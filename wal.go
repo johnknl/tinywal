@@ -210,7 +210,8 @@ type WAL struct {
 // Open first takes the directory lock (see the package comment) and returns
 // ErrLocked if another open WAL holds it. It creates wal.lock if missing and
 // never removes it. A new log is created in the current format, with snap.0
-// and snap.1, and every directory entry it creates is synced before Open
+// and snap.1, and every directory entry on the path to the log, including
+// those an earlier failed Open may have created, is synced before Open
 // returns. It refuses a log written by an older tinywal format, or by a
 // newer version, with ErrUnsupportedFormat before writing anything; there is
 // no automatic upgrade, so to move such a log, read it with the version that
@@ -219,8 +220,7 @@ type WAL struct {
 // ErrCorruptHeader or ErrCorruptSnapshot for damage, and wraps OS errors. On
 // any error it releases everything it acquired, the lock included.
 func Open(dir string, capacity int64) (*WAL, error) {
-	created, err := mkdirAll(dir)
-	if err != nil {
+	if err := mkdirAll(dir); err != nil {
 		return nil, err
 	}
 
@@ -234,7 +234,7 @@ func Open(dir string, capacity int64) (*WAL, error) {
 		return nil, errors.Join(err, root.Close())
 	}
 
-	w, err := open(root, capacity, syncPaths(dir, created))
+	w, err := open(root, capacity, syncPaths(dir))
 	if err != nil {
 		return nil, errors.Join(err, root.Close(), lock.Close())
 	}
@@ -244,9 +244,9 @@ func Open(dir string, capacity int64) (*WAL, error) {
 	return w, nil
 }
 
-// mkdirAll is os.MkdirAll that also reports the directories it created, from
-// the topmost down.
-func mkdirAll(dir string) ([]string, error) {
+// mkdirAll is os.MkdirAll, written with os.Root so that no path is resolved
+// twice.
+func mkdirAll(dir string) error {
 	var missing []string
 
 	d := filepath.Clean(dir)
@@ -254,12 +254,12 @@ func mkdirAll(dir string) ([]string, error) {
 	for {
 		base, err := os.OpenRoot(d)
 		if err == nil {
-			return missing, errors.Join(mkdirBelow(base, d, missing), base.Close())
+			return errors.Join(mkdirBelow(base, d, missing), base.Close())
 		}
 
 		parent := filepath.Dir(d)
 		if !errors.Is(err, os.ErrNotExist) || parent == d {
-			return nil, err
+			return err
 		}
 
 		missing = append([]string{d}, missing...)
@@ -285,16 +285,20 @@ func mkdirBelow(base *os.Root, path string, dirs []string) error {
 }
 
 // syncPaths lists the directories to sync when a log is created in dir: the
-// ones mkdirAll created, and the parent that holds the entry of the topmost.
-// The entry of dir itself is in its parent, so that is synced even when dir
-// existed already: an earlier Open may have created it and failed before
-// syncing.
-func syncPaths(dir string, created []string) []string {
-	if len(created) == 0 {
-		return []string{filepath.Dir(filepath.Clean(dir))}
+// parent that holds the entry of dir, and every ancestor up to the root of the
+// path as given. An earlier Open may have created some of these directories
+// and failed, or crashed, before syncing them, and a retry cannot tell which,
+// so all of them are synced.
+func syncPaths(dir string) []string {
+	var paths []string
+
+	d := filepath.Clean(dir)
+	for parent := filepath.Dir(d); parent != d; parent = filepath.Dir(d) {
+		paths = append(paths, parent)
+		d = parent
 	}
 
-	return append([]string{filepath.Dir(created[0])}, created...)
+	return paths
 }
 
 func open(root *os.Root, capacity int64, syncAfterCreate []string) (*WAL, error) {

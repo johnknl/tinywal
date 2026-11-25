@@ -325,3 +325,40 @@ func TestOpenFailsWhenParentSyncFails(t *testing.T) {
 
 	mustOpen(t, dir).Close()
 }
+
+// A retry after a failed creation syncs every ancestor entry again, not only
+// the directories the retry itself creates (I4). Observed through an ancestor
+// that cannot be opened for syncing: the retry must fail on it. There is no
+// production hook to observe syncs with (D8).
+func TestOpenRetrySyncsAncestors(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read any directory")
+	}
+
+	t.Chdir(t.TempDir())
+
+	dir := filepath.Join("a", "b", "wal")
+
+	// Creates a/b/wal, then fails the capacity check.
+	if _, err := Open(dir, MinCapacity-1); err == nil {
+		t.Fatal("open succeeded")
+	}
+
+	// Searchable and writable, but not readable: a can be walked through but
+	// not synced.
+	if err := os.Chmod("a", 0o300); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = os.Chmod("a", 0o750) })
+
+	if _, err := Open(dir, testCapacity); err == nil {
+		t.Fatal("retry succeeded without syncing the entry of b in a")
+	}
+
+	if err := os.Chmod("a", 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	mustOpen(t, dir).Close()
+}
