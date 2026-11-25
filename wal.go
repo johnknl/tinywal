@@ -107,6 +107,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -210,9 +211,10 @@ type WAL struct {
 // Open first takes the directory lock (see the package comment) and returns
 // ErrLocked if another open WAL holds it. It creates wal.lock if missing and
 // never removes it. A new log is created in the current format, with snap.0
-// and snap.1, and every directory entry on the path to the log, including
-// those an earlier failed Open may have created, is synced before Open
-// returns. It refuses a log written by an older tinywal format, or by a
+// and snap.1. Every Open, for an existing log too, syncs the directory entries
+// on the path to the log before it returns, so that an interrupted earlier
+// Open cannot leave an acknowledged log in the cache only. That costs one
+// directory sync per path component. It refuses a log written by an older tinywal format, or by a
 // newer version, with ErrUnsupportedFormat before writing anything; there is
 // no automatic upgrade, so to move such a log, read it with the version that
 // wrote it (Snapshot and Replay) and append it to a new log. Open recovers to
@@ -220,7 +222,14 @@ type WAL struct {
 // ErrCorruptHeader or ErrCorruptSnapshot for damage, and wraps OS errors. On
 // any error it releases everything it acquired, the lock included.
 func Open(dir string, capacity int64) (*WAL, error) {
+	// One resolved identity for creating, opening and syncing: Clean would
+	// differ from the OS where a symlink precedes "..".
 	if err := mkdirAll(dir); err != nil {
+		return nil, err
+	}
+
+	dir, err := resolve(dir)
+	if err != nil {
 		return nil, err
 	}
 
@@ -244,39 +253,72 @@ func Open(dir string, capacity int64) (*WAL, error) {
 	return w, nil
 }
 
-// mkdirAll is os.MkdirAll, written with os.Root so that no path is resolved
-// twice.
+// resolve returns the absolute path of dir with every symlink resolved, so
+// that it names the directory the OS reaches through the path as given.
+func resolve(dir string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", err
+	}
+
+	// Only now is it safe to clean lexically: nothing is left to resolve,
+	// except possibly the working directory.
+	abs, err := filepath.Abs(resolved)
+	if err != nil {
+		return "", err
+	}
+
+	return filepath.EvalSymlinks(abs)
+}
+
+// splitLast splits path at its last separator without cleaning it, so that
+// the OS still resolves "..", after a symlink, as it would for dir.
+func splitLast(path string) (parent, name string) {
+	path = strings.TrimRight(path, string(filepath.Separator))
+
+	i := strings.LastIndexByte(path, filepath.Separator)
+	if i < 0 {
+		return ".", path
+	}
+
+	if i == 0 {
+		return string(filepath.Separator), path[1:]
+	}
+
+	return path[:i], path[i+1:]
+}
+
+// mkdirAll is os.MkdirAll, written with os.Root. It never cleans the path, so
+// the OS resolves it as it does in Open.
 func mkdirAll(dir string) error {
 	var missing []string
 
-	d := filepath.Clean(dir)
+	d := dir
 
 	for {
 		base, err := os.OpenRoot(d)
 		if err == nil {
-			return errors.Join(mkdirBelow(base, d, missing), base.Close())
+			return errors.Join(mkdirBelow(base, missing), base.Close())
 		}
 
-		parent := filepath.Dir(d)
-		if !errors.Is(err, os.ErrNotExist) || parent == d {
+		parent, name := splitLast(d)
+		if !errors.Is(err, os.ErrNotExist) || name == "" || name == "." || name == ".." {
 			return err
 		}
 
-		missing = append([]string{d}, missing...)
+		missing = append([]string{name}, missing...)
 		d = parent
 	}
 }
 
-// mkdirBelow creates the directories, topmost first, below the existing
-// directory at path, which is open as base.
-func mkdirBelow(base *os.Root, path string, dirs []string) error {
-	for _, d := range dirs {
-		rel, err := filepath.Rel(path, d)
-		if err != nil {
-			return err
-		}
+// mkdirBelow creates the named directories, one inside the other, below base.
+func mkdirBelow(base *os.Root, names []string) error {
+	rel := ""
 
-		if err = base.Mkdir(rel, dirPerm); err != nil && !errors.Is(err, os.ErrExist) {
+	for _, n := range names {
+		rel = filepath.Join(rel, n)
+
+		if err := base.Mkdir(rel, dirPerm); err != nil && !errors.Is(err, os.ErrExist) {
 			return err
 		}
 	}
@@ -284,27 +326,28 @@ func mkdirBelow(base *os.Root, path string, dirs []string) error {
 	return nil
 }
 
-// syncPaths lists the directories to sync when a log is created in dir: the
-// parent that holds the entry of dir, and every ancestor up to the root of the
-// path as given. An earlier Open may have created some of these directories
-// and failed, or crashed, before syncing them, and a retry cannot tell which,
-// so all of them are synced.
+// syncPaths lists the directories whose sync makes the entries on the way to
+// dir durable: the parent that holds the entry of dir, and every ancestor up
+// to the root. dir is absolute and resolved. An earlier Open may have created
+// some of these entries and failed or crashed before syncing them, and a
+// later Open cannot tell which, so every Open syncs all of them.
 func syncPaths(dir string) []string {
 	var paths []string
 
-	d := filepath.Clean(dir)
-	for parent := filepath.Dir(d); parent != d; parent = filepath.Dir(d) {
-		paths = append(paths, parent)
-		d = parent
+	for d := dir; filepath.Dir(d) != d; {
+		d = filepath.Dir(d)
+		paths = append(paths, d)
 	}
 
 	return paths
 }
 
-func open(root *os.Root, capacity int64, syncAfterCreate []string) (*WAL, error) {
+func open(root *os.Root, capacity int64, namespace []string) (*WAL, error) {
 	f, err := root.OpenFile(logName, os.O_RDWR, filePerm)
 	if errors.Is(err, os.ErrNotExist) {
-		f, err = create(root, capacity, syncAfterCreate)
+		// create syncs the namespace itself.
+		f, err = create(root, capacity, namespace)
+		namespace = nil
 	}
 
 	if err != nil {
@@ -314,7 +357,7 @@ func open(root *os.Root, capacity int64, syncAfterCreate []string) (*WAL, error)
 	w := &WAL{root: root, f: f, open: &batch{}}
 	w.cond.L = &w.mu
 
-	if err = w.load(); err != nil {
+	if err = w.load(namespace); err != nil {
 		return nil, errors.Join(err, unmap(w.mapped), f.Close())
 	}
 
@@ -401,8 +444,12 @@ func create(root *os.Root, capacity int64, syncAfterCreate []string) (*os.File, 
 }
 
 // load maps the log, picks the current slot, loads its snapshot, finds the
-// write position and starts a new epoch.
-func (w *WAL) load() error {
+// write position and starts a new epoch. It syncs the directories in
+// namespace once the format is accepted and before it writes anything: a log
+// that an earlier, interrupted Open created may be visible in the cache
+// only, and nothing may be acknowledged until its entries are durable. It
+// never removes the log.
+func (w *WAL) load(namespace []string) error {
 	fi, err := w.f.Stat()
 	if err != nil {
 		return err
@@ -438,6 +485,18 @@ func (w *WAL) load() error {
 		w.slot, w.cur = s1, 1
 	default:
 		return ErrCorruptHeader
+	}
+
+	if namespace != nil {
+		if err = syncDir(w.root); err != nil {
+			return err
+		}
+	}
+
+	for _, p := range namespace {
+		if err = syncPath(p); err != nil {
+			return err
+		}
 	}
 
 	if err = w.loadSnapshot(); err != nil {

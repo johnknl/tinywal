@@ -362,3 +362,90 @@ func TestOpenRetrySyncsAncestors(t *testing.T) {
 
 	mustOpen(t, dir).Close()
 }
+
+// An existing log whose directory entries may still be in the cache only (the
+// creating Open died after the rename) has them synced by every later Open,
+// before it acknowledges anything, and is never removed for it (I4). Observed
+// through an ancestor that cannot be opened for syncing.
+func TestOpenSyncsAncestorsOfExistingLog(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read any directory")
+	}
+
+	t.Chdir(t.TempDir())
+
+	dir := filepath.Join("a", "b", "wal")
+	mustOpen(t, dir).Close() // the log now exists
+
+	if err := os.Chmod("a", 0o300); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = os.Chmod("a", 0o750) })
+
+	if _, err := Open(dir, testCapacity); err == nil {
+		t.Fatal("open of an existing log succeeded without syncing the entry of b in a")
+	}
+
+	if err := os.Chmod("a", 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, logName)); err != nil {
+		t.Fatalf("existing log removed: %v", err)
+	}
+
+	mustOpen(t, dir).Close()
+}
+
+// The directory that is created, opened and synced is the one the OS reaches
+// through the path as given: P/link/../wal with link -> Q/inner is Q/wal. The
+// path is built by string, as filepath.Join would clean it.
+func TestOpenResolvesSymlinkBeforeDotDot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read any directory")
+	}
+
+	base := t.TempDir()
+	p, q := filepath.Join(base, "P"), filepath.Join(base, "Q")
+
+	if err := os.MkdirAll(filepath.Join(q, "inner"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Mkdir(p, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(filepath.Join(q, "inner"), filepath.Join(p, "link")); err != nil {
+		t.Fatal(err)
+	}
+
+	raw := p + "/link/../wal"
+
+	// Q, the real parent, cannot be synced: Open must fail on it, and not
+	// succeed by syncing P.
+	if err := os.Chmod(q, 0o300); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = os.Chmod(q, 0o750) })
+
+	if _, err := Open(raw, testCapacity); err == nil {
+		t.Fatal("open succeeded without syncing the real parent")
+	}
+
+	if err := os.Chmod(q, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	mustOpen(t, raw).Close()
+
+	if _, err := os.Stat(filepath.Join(q, "wal", logName)); err != nil {
+		t.Fatalf("log not in the resolved directory: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(p, "wal")); err == nil {
+		t.Fatal("a directory was created at the cleaned path")
+	}
+}
