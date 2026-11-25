@@ -64,6 +64,7 @@ import (
 	"hash/crc32"
 	"math"
 	"os"
+	"path/filepath"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -98,6 +99,9 @@ var (
 	ErrCorruptHeader = errors.New("tinywal: corrupt header")
 	// ErrCorruptSnapshot is returned by Open when the current snapshot fails its checksum.
 	ErrCorruptSnapshot = errors.New("tinywal: corrupt snapshot")
+	// ErrLocked is returned by Open when another open WAL, in this process or
+	// another, holds the directory.
+	ErrLocked = errors.New("tinywal: directory is in use by another WAL")
 
 	crcTable = crc32.MakeTable(crc32.Castagnoli)
 )
@@ -133,6 +137,7 @@ type WAL struct {
 	f        *os.File
 	open     *batch
 	root     *os.Root
+	lock     *os.File // holds the directory lock until Close
 	cond     sync.Cond
 	scratch  []byte
 	snapData []byte
@@ -152,7 +157,8 @@ type WAL struct {
 // Open opens the WAL in dir, creating it with a ring of capacity bytes if it
 // does not exist. For an existing log, capacity is ignored.
 func Open(dir string, capacity int64) (*WAL, error) {
-	if err := os.MkdirAll(dir, dirPerm); err != nil {
+	created, err := mkdirAll(dir)
+	if err != nil {
 		return nil, err
 	}
 
@@ -161,18 +167,67 @@ func Open(dir string, capacity int64) (*WAL, error) {
 		return nil, err
 	}
 
-	w, err := open(root, capacity)
+	lock, err := lockDir(root)
 	if err != nil {
 		return nil, errors.Join(err, root.Close())
 	}
 
+	w, err := open(root, capacity, syncPaths(dir, created))
+	if err != nil {
+		return nil, errors.Join(err, root.Close(), lock.Close())
+	}
+
+	w.lock = lock
+
 	return w, nil
 }
 
-func open(root *os.Root, capacity int64) (*WAL, error) {
+// mkdirAll is os.MkdirAll that also reports the directories it created, from
+// the topmost down.
+func mkdirAll(dir string) ([]string, error) {
+	var missing []string
+
+	for d := filepath.Clean(dir); ; {
+		r, err := os.OpenRoot(d)
+		if err == nil {
+			_ = r.Close()
+			break
+		}
+
+		if !errors.Is(err, os.ErrNotExist) {
+			break
+		}
+
+		missing = append([]string{d}, missing...)
+
+		parent := filepath.Dir(d)
+		if parent == d {
+			break
+		}
+
+		d = parent
+	}
+
+	return missing, os.MkdirAll(dir, dirPerm)
+}
+
+// syncPaths lists the directories to sync when a log is created in dir: the
+// ones mkdirAll created, and the parent that holds the entry of the topmost.
+// The entry of dir itself is in its parent, so that is synced even when dir
+// existed already: an earlier Open may have created it and failed before
+// syncing.
+func syncPaths(dir string, created []string) []string {
+	if len(created) == 0 {
+		return []string{filepath.Dir(filepath.Clean(dir))}
+	}
+
+	return append([]string{filepath.Dir(created[0])}, created...)
+}
+
+func open(root *os.Root, capacity int64, syncAfterCreate []string) (*WAL, error) {
 	f, err := root.OpenFile(logName, os.O_RDWR, filePerm)
 	if errors.Is(err, os.ErrNotExist) {
-		f, err = create(root, capacity)
+		f, err = create(root, capacity, syncAfterCreate)
 	}
 
 	if err != nil {
@@ -189,10 +244,28 @@ func open(root *os.Root, capacity int64) (*WAL, error) {
 	return w, nil
 }
 
-// create makes a zero-filled log with an initial slot, atomically.
-func create(root *os.Root, capacity int64) (*os.File, error) {
+// create makes a zero-filled log with an initial slot, atomically, together
+// with its empty snapshot files, and makes every directory entry durable: the
+// snapshot files before wal.log is renamed into place, the rest after.
+func create(root *os.Root, capacity int64, syncAfterCreate []string) (*os.File, error) {
 	if capacity < MinCapacity || capacity > math.MaxInt64-headerSize {
 		return nil, fmt.Errorf("tinywal: capacity %d below minimum %d", capacity, MinCapacity)
+	}
+
+	// Empty files left by a crash before the rename are fine.
+	for _, name := range snapNames {
+		f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE, filePerm)
+		if err != nil {
+			return nil, err
+		}
+
+		if err = f.Close(); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := syncDir(root); err != nil {
+		return nil, err
 	}
 
 	tmp := logName + ".tmp"
@@ -217,16 +290,34 @@ func create(root *os.Root, capacity int64) (*os.File, error) {
 		err = closeErr
 	}
 
+	renamed := false
+
 	if err == nil {
-		err = root.Rename(tmp, logName)
+		if err = root.Rename(tmp, logName); err == nil {
+			renamed = true
+		}
 	}
 
 	if err == nil {
 		err = syncDir(root)
 	}
 
+	for _, p := range syncAfterCreate {
+		if err != nil {
+			break
+		}
+
+		err = syncPath(p)
+	}
+
 	if err != nil {
-		return nil, errors.Join(err, root.Remove(tmp))
+		// Without the log in place, a retry creates it again, and syncs again.
+		err = errors.Join(err, root.Remove(tmp))
+		if renamed {
+			err = errors.Join(err, root.Remove(logName))
+		}
+
+		return nil, err
 	}
 
 	return root.OpenFile(logName, os.O_RDWR, filePerm)
@@ -606,7 +697,7 @@ func (w *WAL) Close() error {
 	w.cond.Broadcast()
 	w.mu.Unlock()
 
-	return errors.Join(unmap(w.mapped), w.f.Close(), w.root.Close())
+	return errors.Join(unmap(w.mapped), w.f.Close(), w.root.Close(), w.lock.Close())
 }
 
 // acquire takes the busy slot, excluding flushes, for exclusive access.
@@ -635,18 +726,13 @@ func (w *WAL) release() {
 }
 
 // writeSnapshot writes state at the start of the snapshot file name,
-// durably. The current slot never refers to name. The file is not truncated:
-// the slot records the snapshot's length, so stale bytes after it are
-// ignored, and an overwrite that does not grow the file only needs
-// fdatasync. The directory is synced only when the file is created.
+// durably. The file exists since the log was created; a missing file is an
+// error, never created here, so no directory entry is at stake. The current
+// slot never refers to name. The file is not truncated: the slot records the
+// snapshot's length, so stale bytes after it are ignored, and an overwrite
+// that does not grow the file only needs fdatasync.
 func (w *WAL) writeSnapshot(name string, state []byte) error {
 	f, err := w.root.OpenFile(name, os.O_WRONLY, filePerm)
-
-	created := errors.Is(err, os.ErrNotExist)
-	if created {
-		f, err = w.root.OpenFile(name, os.O_WRONLY|os.O_CREATE, filePerm)
-	}
-
 	if err != nil {
 		return err
 	}
@@ -656,15 +742,7 @@ func (w *WAL) writeSnapshot(name string, state []byte) error {
 		err = datasync(f)
 	}
 
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-
-	if err != nil || !created {
-		return err
-	}
-
-	return syncDir(w.root)
+	return errors.Join(err, f.Close())
 }
 
 // writeRing writes buf to the ring at absolute position abs, wrapping.
@@ -808,6 +886,16 @@ func (r ring) checksumOK(abs uint64, h frameHeader) bool {
 	crc := crc32.Update(crc32.Checksum(a, crcTable), crcTable, b)
 
 	return crc == h.crc
+}
+
+// syncPath syncs the directory at path.
+func syncPath(path string) error {
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return err
+	}
+
+	return errors.Join(syncDir(root), root.Close())
 }
 
 func syncDir(root *os.Root) (err error) {

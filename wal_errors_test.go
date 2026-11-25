@@ -239,6 +239,10 @@ func TestCompactSnapshotWriteFails(t *testing.T) {
 
 	// Compact writes the file the current slot does not use; block it.
 	target := snapNames[1-w.slot.snapFile]
+	if err := os.Remove(filepath.Join(dir, target)); err != nil {
+		t.Fatal(err)
+	}
+
 	if err := os.Mkdir(filepath.Join(dir, target), 0o750); err != nil {
 		t.Fatal(err)
 	}
