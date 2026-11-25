@@ -25,7 +25,27 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 )
+
+// stressTimeout bounds every wait in the stress test, so a failure cannot hang
+// the suite.
+const stressTimeout = 10 * time.Second
+
+// waitFor polls cond until it holds, and fails the test after stressTimeout.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+
+	deadline := time.Now().Add(stressTimeout)
+
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+
+		time.Sleep(50 * time.Microsecond)
+	}
+}
 
 // Snapshot never pairs a new index with old bytes, even when Compact's slot
 // rides another caller's flush (AC4). The state encodes its own index.
@@ -39,12 +59,20 @@ func TestSnapshotPairCoherent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer w.Close()
+	// Cleanups run last in, first out: a failed round releases its Replay and
+	// stops its reader before Close waits for them.
+	t.Cleanup(func() { _ = w.Close() })
 
 	mustAppend(t, w, "seed") // Replay needs a live record to call back
 
 	for round := range rounds {
 		hold, release := make(chan struct{}), make(chan struct{})
+
+		var releaseOnce sync.Once
+
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+
+		t.Cleanup(unblock)
 
 		// A Replay holds busy, so the Append and the Compact queue behind it
 		// and share the next flush.
@@ -57,7 +85,16 @@ func TestSnapshotPairCoherent(t *testing.T) {
 			})
 		}()
 
-		<-hold
+		select {
+		case <-hold:
+		case <-time.After(stressTimeout):
+			t.Fatal("Replay never started")
+		}
+
+		// The Replay holds busy, so durIdx cannot move until it is released:
+		// this is the index the Compact below covers. It leaves the Append's
+		// record live for the next round's Replay.
+		up := idx0(w)
 
 		var wg sync.WaitGroup
 
@@ -68,24 +105,26 @@ func TestSnapshotPairCoherent(t *testing.T) {
 		})
 
 		// Wait for the Append to be queued, then queue the Compact.
-		for {
+		waitFor(t, "the Append to queue", func() bool {
 			w.mu.Lock()
-			n := w.open.n
-			w.mu.Unlock()
+			defer w.mu.Unlock()
 
-			if n > 0 {
-				break
-			}
-		}
+			return w.open.n > 0
+		})
 
 		wg.Go(func() {
-			up := idx0(w)
 			if cerr := w.Compact([]byte(strconv.FormatUint(up, 10)), up); cerr != nil {
 				t.Error(cerr)
 			}
 		})
 
 		stop := make(chan struct{})
+
+		var stopOnce sync.Once
+
+		halt := func() { stopOnce.Do(func() { close(stop) }) }
+
+		t.Cleanup(halt)
 
 		var readers sync.WaitGroup
 
@@ -105,14 +144,36 @@ func TestSnapshotPairCoherent(t *testing.T) {
 			}
 		})
 
-		close(release)
-		wg.Wait()
-		close(stop)
+		// Release the Replay only once the Compact's slot is queued, so that
+		// the Append and the Compact certainly share one flush.
+		waitFor(t, "the Compact to queue", func() bool {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+
+			return w.open.slot != nil
+		})
+
+		unblock()
+
+		finished := make(chan struct{})
+
+		go func() {
+			wg.Wait()
+			close(finished)
+		}()
+
+		select {
+		case <-finished:
+		case <-time.After(stressTimeout):
+			t.Fatal("Append and Compact did not finish")
+		}
+
+		halt()
 		readers.Wait()
 	}
 }
 
-// idx0 is the last durable index: the Compact in the test above covers it.
+// idx0 is the last durable index.
 func idx0(w *WAL) uint64 {
 	w.mu.Lock()
 	defer w.mu.Unlock()
