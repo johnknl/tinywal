@@ -57,20 +57,26 @@ func benchOpen(b *testing.B) *WAL {
 	return w
 }
 
-// warm fills the ring, using few, large flushes, and releases it again.
+// reclaimMu serialises everything that frees ring space with picking the
+// index of a Compact: a Release past an index that a compactor has read, but
+// not yet compacted, would make that Compact fail its range check.
+var reclaimMu sync.Mutex
+
+// warm fills the ring, using few, large flushes first and then ever smaller
+// records, so that the whole ring is touched, and releases it again.
 func warm(b *testing.B, w *WAL) {
 	b.Helper()
 
-	records := newRecords(512, 4096)
+	for _, records := range [][][]byte{newRecords(512, 4096), newRecords(1, 4096), newRecords(1, 1)} {
+		for {
+			_, err := w.Append(records)
+			if errors.Is(err, ErrFull) {
+				break
+			}
 
-	for {
-		_, err := w.Append(records)
-		if errors.Is(err, ErrFull) {
-			break
-		}
-
-		if err != nil {
-			b.Fatal(err)
+			if err != nil {
+				b.Fatal(err)
+			}
 		}
 	}
 
@@ -98,7 +104,11 @@ func appendOrRelease(w *WAL, records [][]byte) error {
 			return err
 		}
 
-		if err = w.Release(w.lastDurable()); err != nil {
+		reclaimMu.Lock()
+		err = w.Release(w.lastDurable())
+		reclaimMu.Unlock()
+
+		if err != nil {
 			return err
 		}
 	}
@@ -173,7 +183,11 @@ func appendChunked(b *testing.B, w *WAL, writers, batch, n, size int) {
 		if done < n {
 			b.StopTimer()
 
-			if err := w.Release(w.lastDurable()); err != nil {
+			reclaimMu.Lock()
+			err := w.Release(w.lastDurable())
+			reclaimMu.Unlock()
+
+			if err != nil {
 				b.Fatal(err)
 			}
 
@@ -300,7 +314,11 @@ func BenchmarkAppendDuringCompact(b *testing.B) {
 					case <-tick.C:
 					}
 
-					if err := w.Compact(state, w.lastDurable()); err != nil {
+					reclaimMu.Lock()
+					err := w.Compact(state, w.lastDurable())
+					reclaimMu.Unlock()
+
+					if err != nil {
 						b.Error(err)
 						return
 					}
