@@ -9,13 +9,18 @@ next, err := w.Append([][]byte{[]byte("d")})
 
 `Append` takes a batch of records and returns the index of the first one; the
 others follow consecutively. An empty batch does nothing and returns
-`0, nil`.
+`0, nil`, also after `Close`.
 
 ## Durability
 
 When `Append` returns `nil`, all of its records have been written and synced
 to stable storage. There is no separate flush call and nothing buffered in the
 WAL that `Close` would have to write.
+
+After a crash, a call is recovered whole or not at all, also when it shared a
+group commit with other calls; see [Recovery](recovery.md#what-survives-a-crash).
+That includes calls that returned an error: they may still turn up after a
+restart, so deduplicate on your side if you need exactly-once processing.
 
 Appended records are visible to `Replay` right away.
 
@@ -91,7 +96,8 @@ snapshot file inside `Compact` is different: `Compact` returns that error, the
 log is unchanged and stays usable. See [Compaction](compaction.md#when-compact-fails).
 
 The error does not tell you whether the records of the failed flush reached
-the disk. They may or may not be there after you reopen. Records whose
+the disk. They may or may not be there after you reopen, and a call is then
+there whole or not at all. Records whose
 `Append` returned `nil` earlier are unaffected.
 
 The same goes for a crash: records of an `Append` that did not return may or

@@ -15,11 +15,15 @@ umask. It contains:
 | File | Content |
 |---|---|
 | `wal.log` | The two header slots followed by the ring. |
-| `snap.0`, `snap.1` | Snapshots, written alternately by `Compact`. Created when first needed. |
+| `snap.0`, `snap.1` | Snapshots, written alternately by `Compact`. Both are created, empty, together with the log. |
+| `wal.lock` | Empty. `Open` locks it so that only one WAL is open on the directory. Created by `Open`, never removed. |
 | `wal.log.tmp` | Only while a new log is being created. |
 
-Do not modify these files, and do not put two WALs in one directory. See
-[Recovery](recovery.md#one-wal-per-directory).
+Do not modify or delete these files, `wal.lock` included, and do not put two
+WALs in one directory: a second `Open` of an open directory fails with
+`ErrLocked`. See [Recovery](recovery.md#one-wal-per-directory). A log written
+by an older version of tinywal is refused with `ErrUnsupportedFormat`; see
+[Recovery](recovery.md#format-version).
 
 ## `capacity`
 

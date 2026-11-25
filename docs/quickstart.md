@@ -52,8 +52,9 @@ What happens here:
   your in-memory state.
 - `Append` takes a batch of records, gives them consecutive indexes and
   returns the index of the first one.
-- `Close` releases the file. Appended records are already durable, so
-  nothing is lost if the process dies without calling it.
+- `Close` waits for running work, then releases the file and the directory
+  lock. Appended records are already durable, so nothing is lost if the
+  process dies without calling it.
 
 A log that is only appended to eventually fills up. Add `Compact` or
 `Release` calls to your program: see [Compaction](compaction.md).

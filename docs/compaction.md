@@ -80,7 +80,8 @@ records at once.
 ## When Compact fails
 
 If `Compact` cannot write the snapshot file, it returns the error and the log is
-unchanged and still usable. If the failure happens in the write and sync that
+unchanged and still usable. This includes a snapshot file that is missing
+(deleted by hand): `Compact` never creates one. If the failure happens in the write and sync that
 makes the new state current, the WAL becomes unusable like after any failed
 write; see [Appending](appending.md#after-a-failed-write).
 

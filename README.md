@@ -45,8 +45,14 @@ replay, compaction, the recovery and failure model, configuration, limits and
 caveats, platform notes) is in [`docs/`](docs/index.md) and built with
 [MkDocs](https://www.mkdocs.org/): `make docs` serves it locally with live reload.
 
-Note that the on-disk format will gain a version marker in an upcoming
-release, and there is no automatic upgrade of existing logs yet.
+Note that this version writes a versioned on-disk format. There is no
+automatic upgrade yet: a log written by a previous version of tinywal cannot
+be opened (`Open` returns `ErrUnsupportedFormat` and changes nothing). To move
+it, read it with the old version (`Snapshot` plus `Replay`) and append it to a
+new log. See [Recovery](docs/recovery.md#format-version).
+
+Only one WAL can be open on a directory (`ErrLocked`); the directory also
+holds a `wal.lock` file that must not be deleted.
 
 ## Performance
 
@@ -66,8 +72,12 @@ state takes about 0.9 ms, `Release` about 0.45 ms; compacting every 5 ms
 under 16 concurrent writers costs about 1% of append throughput.
 
 ```
-go test -run x -bench . ./...
+make bench                       # run once; compare only with bench-compare
+make bench-compare BASE=<rev>    # interleaved A/B against a revision
 ```
+
+The fsync-bound numbers are only comparable within one interleaved run on one
+machine; Linux is the target platform.
 
 ## Testing
 

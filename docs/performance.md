@@ -27,5 +27,13 @@ with concurrent writers and with records per call; see
 To run the benchmarks yourself, from a checkout of the repository:
 
 ```text
-go test -run x -bench . ./...
+make bench
+make bench-compare BASE=<rev> [ROUNDS=8]
 ```
+
+`make bench` runs every benchmark once. The append, truncate and compact
+benchmarks are bound by fsync latency, so their numbers are noisy and only
+comparable within one interleaved run on one machine. To compare the working
+tree with another revision, use `make bench-compare`: it runs both
+interleaved and compares them with `benchstat`; keep the machine otherwise
+idle. Linux is the target platform.

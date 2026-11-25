@@ -14,7 +14,10 @@ err := w.Replay(func(index uint64, data []byte) error {
 ```
 
 `Snapshot` returns the state stored by the latest `Compact` and the index of
-the last record it covers. Treat the returned slice as read-only.
+the last record it covers. The two always belong together: you never get the
+index of a newer `Compact` with the state of an older one, and a new snapshot
+becomes visible only once it is durable. Treat the returned slice as
+read-only.
 
 `Replay` calls your function for every live record, oldest first, with the
 record's index. The live records are those after the last `Compact` or
