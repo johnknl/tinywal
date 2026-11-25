@@ -331,9 +331,16 @@ func noSnapshot(int) (string, uint64) { return "", 0 }
 func crashLog(t *testing.T, prep func(*testing.T, *WAL)) (*WAL, string) {
 	t.Helper()
 
+	return crashLogSized(t, crashCapacity, prep)
+}
+
+// crashLogSized is crashLog with a ring of the given capacity.
+func crashLogSized(t *testing.T, capacity int64, prep func(*testing.T, *WAL)) (*WAL, string) {
+	t.Helper()
+
 	dir := t.TempDir()
 
-	w, err := Open(dir, crashCapacity)
+	w, err := Open(dir, capacity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -355,6 +362,38 @@ func TestCrashImagesWholeCalls(t *testing.T) {
 	r := captureFlush(t, w, dir, sp)
 
 	explore(t, r, [][]string{r.base}, noSnapshot, 150, 1)
+}
+
+// AC6, larger flushes: on a bigger ring one flush changes more sectors than
+// masks tries exhaustively, so the subsets are the empty, the full, every
+// single-sector and every all-but-one set, plus seeded random samples.
+func TestCrashImagesLargeFlushSampled(t *testing.T) {
+	const ring = 64 << 10
+
+	w, dir := crashLogSized(t, ring, func(t *testing.T, w *WAL) { appendCall(t, w, "durable") })
+	r := captureFlush(t, w, dir, flushSpec{tag: "L", calls: 10, per: 3})
+
+	n := len(r.changed)
+	if n <= 8 {
+		t.Fatalf("the flush changed %d sectors; the sampled branch needs more than 8", n)
+	}
+
+	full := uint64(1)<<n - 1
+	got := masks(n, 0, rand.New(rand.NewSource(1)))
+
+	for _, want := range []uint64{0, full, 1, uint64(1) << (n - 1), full &^ 1} {
+		if !slices.Contains(got, want) {
+			t.Fatalf("mask %b missing from the %d sectors' subsets", want, n)
+		}
+	}
+
+	if len(got) >= 1<<n {
+		t.Fatalf("%d subsets of %d sectors: not sampled", len(got), n)
+	}
+
+	for seed := int64(1); seed <= 2; seed++ {
+		explore(t, r, [][]string{r.base}, noSnapshot, 60, seed)
+	}
 }
 
 // The same, with the flush crossing the end of the ring.
