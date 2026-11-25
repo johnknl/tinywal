@@ -74,7 +74,10 @@ const (
 	logName      = "wal.log"
 	slotSize     = 4096
 	headerSize   = 2 * slotSize
-	slotLen      = 4 + 8 + 8 + 8 + 8 + 8 + 4 + 4 + 1
+	slotLen      = 64 // the bytes of a slot block that carry meaning
+	slotMarker   = 0xFF
+	slotMagic    = "TWAL"
+	slotVersion  = 1
 	frameHdrLen  = 4 + 4 + 8 + 8 + 4
 	maxRecord    = 64 << 20
 	maxBatchSize = 1024
@@ -102,6 +105,9 @@ var (
 	// ErrLocked is returned by Open when another open WAL, in this process or
 	// another, holds the directory.
 	ErrLocked = errors.New("tinywal: directory is in use by another WAL")
+	// ErrUnsupportedFormat is returned by Open for a log written by an older
+	// tinywal format, or by a newer version. Nothing on disk was changed.
+	ErrUnsupportedFormat = errors.New("tinywal: unsupported log format")
 
 	crcTable = crc32.MakeTable(crc32.Castagnoli)
 )
@@ -187,28 +193,39 @@ func Open(dir string, capacity int64) (*WAL, error) {
 func mkdirAll(dir string) ([]string, error) {
 	var missing []string
 
-	for d := filepath.Clean(dir); ; {
-		r, err := os.OpenRoot(d)
+	d := filepath.Clean(dir)
+
+	for {
+		base, err := os.OpenRoot(d)
 		if err == nil {
-			_ = r.Close()
-			break
+			return missing, errors.Join(mkdirBelow(base, d, missing), base.Close())
 		}
 
-		if !errors.Is(err, os.ErrNotExist) {
-			break
+		parent := filepath.Dir(d)
+		if !errors.Is(err, os.ErrNotExist) || parent == d {
+			return nil, err
 		}
 
 		missing = append([]string{d}, missing...)
-
-		parent := filepath.Dir(d)
-		if parent == d {
-			break
-		}
-
 		d = parent
 	}
+}
 
-	return missing, os.MkdirAll(dir, dirPerm)
+// mkdirBelow creates the directories, topmost first, below the existing
+// directory at path, which is open as base.
+func mkdirBelow(base *os.Root, path string, dirs []string) error {
+	for _, d := range dirs {
+		rel, err := filepath.Rel(path, d)
+		if err != nil {
+			return err
+		}
+
+		if err = base.Mkdir(rel, dirPerm); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // syncPaths lists the directories to sync when a log is created in dir: the
@@ -341,13 +358,23 @@ func (w *WAL) load() error {
 
 	w.ring = newRing(w.mapped[headerSize:])
 
-	s0, ok0 := parseSlot(w.mapped[:slotSize])
-	s1, ok1 := parseSlot(w.mapped[slotSize:headerSize])
+	k0, s0 := classifySlot(w.mapped[:slotSize])
+	k1, s1 := classifySlot(w.mapped[slotSize:headerSize])
+
+	// Refuse before anything is written: a v1 log never holds a valid v0
+	// slot, so one means an old log, which is never reinterpreted.
+	if k0 == slotUnsupported || k1 == slotUnsupported {
+		return fmt.Errorf("%w: unknown format version", ErrUnsupportedFormat)
+	}
+
+	if k0 == slotV0 || k1 == slotV0 {
+		return fmt.Errorf("%w: log written by an older tinywal format; no automatic upgrade", ErrUnsupportedFormat)
+	}
 
 	switch {
-	case ok0 && (!ok1 || s0.seq > s1.seq):
+	case k0 == slotV1 && (k1 != slotV1 || s0.seq > s1.seq):
 		w.slot, w.cur = s0, 0
-	case ok1:
+	case k1 == slotV1:
 		w.slot, w.cur = s1, 1
 	default:
 		return ErrCorruptHeader
@@ -762,6 +789,9 @@ func (w *WAL) writeRing(buf []byte, abs uint64) error {
 	return nil
 }
 
+// encodeSlot encodes s as a v1 slot: the v0 field offsets, with a marker
+// where v0 keeps snapFile (every v0 reader rejects it) and the magic and
+// version at the end.
 func encodeSlot(s slot) []byte {
 	b := make([]byte, 4, slotLen)
 	b = binary.LittleEndian.AppendUint64(b, s.seq)
@@ -771,14 +801,67 @@ func encodeSlot(s slot) []byte {
 	b = binary.LittleEndian.AppendUint64(b, s.snapLen)
 	b = binary.LittleEndian.AppendUint32(b, s.snapCRC)
 	b = binary.LittleEndian.AppendUint32(b, s.epoch)
-	b = append(b, s.snapFile)
+	b = append(b, slotMarker, s.snapFile, 0, 0)
+	b = append(b, slotMagic...)
+	b = binary.LittleEndian.AppendUint32(b, slotVersion)
 	binary.LittleEndian.PutUint32(b, crc32.Checksum(b[4:], crcTable))
 
 	return b
 }
 
+// slotKind says what a slot block holds.
+type slotKind uint8
+
+const (
+	slotInvalid     slotKind = iota // torn or never written
+	slotV1                          // a valid slot of this format
+	slotV0                          // a valid slot of the format before versions
+	slotUnsupported                 // carries the magic with another version
+)
+
+// classifySlot says which format b holds. Only for slotV1 is the slot
+// returned.
+func classifySlot(b []byte) (slotKind, slot) {
+	if string(b[56:60]) == slotMagic {
+		if binary.LittleEndian.Uint32(b[60:]) != slotVersion {
+			return slotUnsupported, slot{}
+		}
+
+		if s, ok := parseSlot(b); ok {
+			return slotV1, s
+		}
+
+		return slotInvalid, slot{}
+	}
+
+	if isSlotV0(b) {
+		return slotV0, slot{}
+	}
+
+	return slotInvalid, slot{}
+}
+
+// isSlotV0 reports whether b is a valid slot of the format before versions:
+// 53 bytes, a checksum over bytes 4 to 52, snapFile at 52.
+func isSlotV0(b []byte) bool {
+	if crc32.Checksum(b[4:53], crcTable) != binary.LittleEndian.Uint32(b) {
+		return false
+	}
+
+	return slotInRange(slot{
+		seq:      binary.LittleEndian.Uint64(b[4:]),
+		readAbs:  binary.LittleEndian.Uint64(b[12:]),
+		readIdx:  binary.LittleEndian.Uint64(b[20:]),
+		snapIdx:  binary.LittleEndian.Uint64(b[28:]),
+		snapFile: b[52],
+	})
+}
+
+// parseSlot decodes a valid v1 slot.
 func parseSlot(b []byte) (slot, bool) {
-	if crc32.Checksum(b[4:slotLen], crcTable) != binary.LittleEndian.Uint32(b) {
+	if crc32.Checksum(b[4:slotLen], crcTable) != binary.LittleEndian.Uint32(b) ||
+		string(b[56:60]) != slotMagic || binary.LittleEndian.Uint32(b[60:]) != slotVersion ||
+		b[52] != slotMarker {
 		return slot{}, false
 	}
 
@@ -790,16 +873,19 @@ func parseSlot(b []byte) (slot, bool) {
 		snapLen:  binary.LittleEndian.Uint64(b[36:]),
 		snapCRC:  binary.LittleEndian.Uint32(b[44:]),
 		epoch:    binary.LittleEndian.Uint32(b[48:]),
-		snapFile: b[52],
+		snapFile: b[53],
 	}
 
-	// Positions and indexes stay far below 2^63 in practice; a slot beyond
-	// that, or with a snapshot past its first live record, is damaged.
-	valid := s.seq > 0 && s.snapFile < 2 &&
+	return s, slotInRange(s)
+}
+
+// slotInRange checks the fields. Positions and indexes stay far below 2^63 in
+// practice; a slot beyond that, or with a snapshot past its first live
+// record, is damaged.
+func slotInRange(s slot) bool {
+	return s.seq > 0 && s.snapFile < 2 &&
 		s.readAbs <= math.MaxInt64 && s.readIdx >= 1 && s.readIdx <= math.MaxInt64 &&
 		s.snapIdx < s.readIdx
-
-	return s, valid
 }
 
 func appendFrame(buf []byte, gen, idx uint64, epoch uint32, data []byte) []byte {

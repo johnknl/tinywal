@@ -228,7 +228,10 @@ func FuzzCorruption(f *testing.F) {
 
 		off := int(offset % uint32(len(file)))
 		n := copy(file[off:], patch)
+		// Bytes 56 to 63 of either slot hold the magic and the version: damage
+		// there can make a slot unsupported, even the one not in use.
 		harmless := !overlaps(off, n, cur*slotSize, slotLen) &&
+			!overlaps(off, n, (1-cur)*slotSize+56, 8) &&
 			!overlapsRing(off, n, live.readAbs, end, capacity)
 
 		if err = os.WriteFile(path, file, 0o600); err != nil {
@@ -241,7 +244,7 @@ func FuzzCorruption(f *testing.F) {
 		}
 
 		if err != nil {
-			if !errors.Is(err, ErrCorruptHeader) && !errors.Is(err, ErrCorruptSnapshot) {
+			if !isRecoveryError(err) {
 				t.Fatalf("open failed with an unexpected error: %v", err)
 			}
 
@@ -298,6 +301,12 @@ func FuzzCorruption(f *testing.F) {
 			t.Fatalf("reopen after recovery: %v", err)
 		}
 	})
+}
+
+// isRecoveryError reports whether err is a refusal that damage can cause.
+func isRecoveryError(err error) bool {
+	return errors.Is(err, ErrCorruptHeader) || errors.Is(err, ErrCorruptSnapshot) ||
+		errors.Is(err, ErrUnsupportedFormat)
 }
 
 // overlaps reports whether [off, off+n) intersects [start, start+size).
