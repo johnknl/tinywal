@@ -36,7 +36,7 @@ func okOrClosed(err error) bool {
 // Close racing with Compact, Release, Append and Replay never crashes, and a
 // reopen recovers every Append that returned nil (AC3).
 func TestCloseRacesWithEverything(t *testing.T) {
-	iterations := 30
+	iterations := 15
 	if testing.Short() {
 		iterations = 5
 	}

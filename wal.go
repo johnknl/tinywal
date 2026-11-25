@@ -80,6 +80,7 @@ const (
 	slotVersion  = 1
 	frameHdrLen  = 4 + 4 + 8 + 8 + 4
 	maxRecord    = 64 << 20
+	batchEnd     = 1 << 31 // flag in the frame's length field: last frame of an Append
 	maxBatchSize = 1024
 	dirPerm      = 0o750
 	filePerm     = 0o600
@@ -425,9 +426,13 @@ func (w *WAL) loadSnapshot() error {
 }
 
 // recoverTail walks the frames from the read position and sets the write
-// position after the last valid one.
+// position after the last complete Append: the committed boundary, which
+// moves past each frame that carries BatchEnd. Valid frames beyond it belong
+// to a call that was not completed and are discarded; the next appends
+// overwrite them, and their older epoch keeps them from coming back.
 func (w *WAL) recoverTail() {
 	abs, idx := w.slot.readAbs, w.slot.readIdx
+	commitAbs, commitIdx := abs, idx
 	limit := w.slot.readAbs + w.ring.size
 
 	var epoch uint32
@@ -439,13 +444,22 @@ func (w *WAL) recoverTail() {
 			break
 		}
 
+		// No call spans an epoch change.
+		if h.epoch > epoch && abs > commitAbs {
+			break
+		}
+
 		epoch = h.epoch
 		abs += h.size()
 		idx++
+
+		if h.end {
+			commitAbs, commitIdx = abs, idx
+		}
 	}
 
-	w.endAbs, w.durAbs = abs, abs
-	w.next, w.durIdx = idx, idx-1
+	w.endAbs, w.durAbs = commitAbs, commitAbs
+	w.next, w.durIdx = commitIdx, commitIdx-1
 }
 
 // Snapshot returns the latest snapshot state and the last index it covers
@@ -505,8 +519,9 @@ func (w *WAL) Append(records [][]byte) (uint64, error) {
 
 	first := w.next
 
-	for _, data := range records {
-		b.buf = appendFrame(b.buf, w.endAbs/w.ring.size, w.next, w.slot.epoch, data)
+	for i, data := range records {
+		end := i == len(records)-1 // BatchEnd marks the last frame of a call
+		b.buf = appendFrame(b.buf, w.endAbs/w.ring.size, w.next, w.slot.epoch, data, end)
 		w.endAbs += frameHdrLen + uint64(len(data))
 		w.next++
 	}
@@ -888,10 +903,18 @@ func slotInRange(s slot) bool {
 		s.snapIdx < s.readIdx
 }
 
-func appendFrame(buf []byte, gen, idx uint64, epoch uint32, data []byte) []byte {
+// appendFrame appends a frame to buf. end sets BatchEnd, bit 31 of the length
+// field, which the checksum covers like the rest.
+func appendFrame(buf []byte, gen, idx uint64, epoch uint32, data []byte, end bool) []byte {
 	start := len(buf)
+	lenFlags := recordLen(data)
+
+	if end {
+		lenFlags |= batchEnd
+	}
+
 	buf = binary.LittleEndian.AppendUint32(buf, 0) // crc, filled in below
-	buf = binary.LittleEndian.AppendUint32(buf, recordLen(data))
+	buf = binary.LittleEndian.AppendUint32(buf, lenFlags)
 	buf = binary.LittleEndian.AppendUint64(buf, gen)
 	buf = binary.LittleEndian.AppendUint64(buf, idx)
 	buf = binary.LittleEndian.AppendUint32(buf, epoch)
@@ -913,9 +936,10 @@ func recordLen(data []byte) uint32 {
 type frameHeader struct {
 	gen    uint64
 	idx    uint64
-	length uint32
+	length uint32 // the record length, without the flags
 	crc    uint32
 	epoch  uint32
+	end    bool // BatchEnd: the last frame of an Append
 }
 
 func (h frameHeader) size() uint64 { return frameHdrLen + uint64(h.length) }
@@ -955,10 +979,12 @@ func (r ring) header(abs uint64) (frameHeader, bool) {
 	a, b := r.span(abs, frameHdrLen)
 	copy(raw[copy(raw[:], a):], b)
 
-	n := binary.LittleEndian.Uint32(raw[4:])
+	lenFlags := binary.LittleEndian.Uint32(raw[4:])
+	n := lenFlags &^ batchEnd
 	h := frameHeader{
 		crc:    binary.LittleEndian.Uint32(raw[:]),
 		length: n,
+		end:    lenFlags&batchEnd != 0,
 		gen:    binary.LittleEndian.Uint64(raw[8:]),
 		idx:    binary.LittleEndian.Uint64(raw[16:]),
 		epoch:  binary.LittleEndian.Uint32(raw[24:]),
