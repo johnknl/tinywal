@@ -116,12 +116,15 @@ type slot struct {
 
 type batch struct {
 	err   error
-	slot  *slot // a header slot to write with this batch, if any
+	slot  *slot  // a header slot to write with this batch, if any
+	state []byte // the snapshot state slot refers to, valid if snapshot
 	buf   []byte
 	start uint64 // absolute position of buf[0]
 	last  uint64 // index of the last record in buf
 	n     int
 	done  bool
+
+	snapshot bool // slot comes with a new snapshot state
 }
 
 // WAL is safe for concurrent use.
@@ -439,7 +442,12 @@ func (w *WAL) commit(b *batch) error {
 		}
 
 		if b.slot != nil {
+			// The slot and the snapshot bytes it references become
+			// visible together, and only now that the slot is durable.
 			w.slot, w.cur = *b.slot, target
+			if b.snapshot {
+				w.snapData = b.state
+			}
 		}
 	}
 
@@ -570,17 +578,9 @@ func (w *WAL) truncate(upTo uint64, state []byte, snapshot bool) error {
 	}
 
 	b := w.open
-	b.slot = &s
+	b.slot, b.state, b.snapshot = &s, stateCopy, snapshot
 
-	if err = w.commit(b); err != nil {
-		return err
-	}
-
-	if snapshot {
-		w.snapData = stateCopy
-	}
-
-	return nil
+	return w.commit(b)
 }
 
 // Close waits for running work, including a Compact or Release, and closes
