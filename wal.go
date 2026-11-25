@@ -142,7 +142,7 @@ type WAL struct {
 	durIdx   uint64
 	next     uint64
 	mu       sync.Mutex
-	truncMu  sync.Mutex // serializes Compact and Release
+	truncMu  sync.Mutex // serializes Compact, Release and Close; taken before mu
 	busy     bool
 }
 
@@ -583,9 +583,15 @@ func (w *WAL) truncate(upTo uint64, state []byte, snapshot bool) error {
 	return nil
 }
 
-// Close waits for running work and closes the log. Pending and later calls
-// fail with ErrClosed.
+// Close waits for running work, including a Compact or Release, and closes
+// the log. Pending and later calls fail with ErrClosed.
 func (w *WAL) Close() error {
+	// truncMu before mu, as in truncate: a running truncation reads the
+	// mapping and must finish before it is unmapped. Holding truncMu until
+	// the resources are released makes a later truncate see ErrClosed.
+	w.truncMu.Lock()
+	defer w.truncMu.Unlock()
+
 	w.mu.Lock()
 	for w.busy {
 		w.cond.Wait()
