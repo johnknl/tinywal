@@ -189,10 +189,18 @@ func FuzzCorruption(f *testing.F) {
 		written := map[uint64][]byte{}
 		states := map[string]bool{"": true}
 
-		for i := range 40 {
-			r := bytes.Repeat([]byte{byte(i)}, 50+i*13%170)
+		// Calls of one to three records are atomic: recovery must end at the
+		// end of a call.
+		callEnds := map[uint64]bool{}
 
-			idx, appendErr := w.Append([][]byte{r})
+		for i := range 40 {
+			call := make([][]byte, 1+i%3)
+			for j := range call {
+				k := i*3 + j
+				call[j] = bytes.Repeat([]byte{byte(k)}, 50+k*13%170)
+			}
+
+			idx, appendErr := w.Append(call)
 			if errors.Is(appendErr, ErrFull) {
 				upTo := w.lastDurable() - 2
 				state := fmt.Appendf(nil, "state@%d", upTo)
@@ -203,14 +211,18 @@ func FuzzCorruption(f *testing.F) {
 
 				states[string(state)] = true
 
-				idx, appendErr = w.Append([][]byte{r})
+				idx, appendErr = w.Append(call)
 			}
 
 			if appendErr != nil {
 				t.Fatal(appendErr)
 			}
 
-			written[idx] = r
+			for j, r := range call {
+				written[idx+uint64(j)] = r
+			}
+
+			callEnds[idx+uint64(len(call))-1] = true
 		}
 
 		// Where the current slot and the live records are, to tell a patch
@@ -276,6 +288,10 @@ func FuzzCorruption(f *testing.F) {
 			return nil
 		}); err != nil {
 			t.Fatal(err)
+		}
+
+		if prev != 0 && !callEnds[prev] {
+			t.Fatalf("recovery ended inside a call, at record %d", prev)
 		}
 
 		if harmless {

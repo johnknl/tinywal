@@ -24,37 +24,79 @@
 // start, snapshots in two files paired with the slots, and group commit so
 // that concurrent appenders share a single sync.
 //
+// # Directory
+//
+// A WAL owns its directory. Open takes an exclusive, non-blocking flock on
+// wal.lock, which it creates if missing and never removes, and holds it until
+// Close; a second Open of the same directory, in this or another process,
+// fails with ErrLocked. The lock is advisory: it protects cooperating tinywal
+// users on one host and a local file system, not against other programs and
+// not on network file systems where flock is not honoured. The directory
+// holds wal.log, snap.0, snap.1 and wal.lock, and none of them may be deleted.
+//
+// # Format
+//
 // The log file is laid out as:
 //
 //	slot 0 (4 KiB) | slot 1 (4 KiB) | ring (capacity bytes)
 //
-// A slot holds:
+// A slot (format version 1) is 64 bytes at the start of its 4 KiB block, the
+// rest of which is zero:
 //
-//	crc32(4) | seq(8) | readAbs(8) | readIdx(8) | snapIdx(8) | snapLen(8) |
-//	snapCRC(4) | epoch(4) | snapFile(1)
+//	crc32c(4) | seq(8) | readAbs(8) | readIdx(8) | snapIdx(8) | snapLen(8) |
+//	snapCRC(4) | epoch(4) | marker(1) = 0xFF | snapFile(1) | reserved(2) |
+//	magic(4) = "TWAL" | version(4) = 1
+//
+// The checksum covers bytes 4 to 63. Before versions existed, snapFile sat
+// where the marker is, and every reader of that format rejects a value of 2 or
+// more, so older binaries cannot mistake a version 1 slot for a valid one.
 //
 // The valid slot with the higher seq is current; updates always overwrite
 // the other slot, so a torn slot write falls back to the previous one.
-// Positions in the ring are absolute byte offsets that only grow; the ring
-// position is abs % capacity and the generation, the number of times the
-// ring has wrapped, is abs / capacity.
+// Open classifies both slots before it writes anything. A slot with the
+// magic and another version, or a valid slot of the format before versions,
+// makes Open fail with ErrUnsupportedFormat and leave every file untouched:
+// there is no automatic upgrade. Positions in the ring are absolute byte
+// offsets that only grow; the ring position is abs % capacity and the
+// generation, the number of times the ring has wrapped, is abs / capacity.
 //
 // A frame in the ring is:
 //
-//	crc32(4) | len(4) | gen(8) | index(8) | epoch(4) | data(len)
+//	crc32c(4) | lenFlags(4) | gen(8) | index(8) | epoch(4) | data(len)
 //
-// Frames are contiguous and wrap byte by byte past the end of the ring. The
-// crc covers everything after itself. Open walks from the current slot's
-// readAbs and stops at the first frame with a bad crc, the wrong generation
-// or index, or an epoch lower than the frame before it: that is the write
-// position. Leftovers from earlier trips around the ring have an older
-// generation; leftovers from a batch torn by a crash have an older epoch,
-// because every Open starts a new epoch and stores it in a slot first.
+// Bits 0 to 30 of lenFlags hold len, at most 64 MiB; bit 31 is BatchEnd,
+// which Append sets on the last frame of each call and nowhere else. The
+// crc covers everything after itself, the flag included. Frames are
+// contiguous and wrap byte by byte past the end of the ring.
 //
-// A snapshot lives in snap.0 or snap.1. Compact writes the new snapshot into
-// the file the current slot does not use, then writes the other slot, so a
+// # Recovery
+//
+// Open walks from the current slot's read position and accepts frames with
+// a good crc, the right generation and index, no flag but BatchEnd, and an
+// epoch that is no lower than the frame before and no higher than the slot's.
+// The write position is the committed boundary: just past the last frame with
+// BatchEnd. Valid frames behind it belong to a call that did not complete;
+// they are discarded, and a new call overwrites them. Leftovers from earlier
+// trips around the ring have an older generation; leftovers of a call torn
+// by a crash have an older epoch, because every Open starts a new epoch and
+// stores it in a slot first, and no call spans an epoch change. So after a
+// crash the log holds a prefix of whole Append calls, without gaps.
+//
+// A crash can persist, in any subset and order, bytes that were written but
+// not yet synced, at sector granularity. A call whose Append returned an
+// error, or whose result was lost, may still be recovered complete. Damage to
+// bytes that were already synced is detected only as the end of the log: the
+// records after it are dropped silently, because a bit flip cannot be told
+// from a torn tail. The guarantees assume that the device honours fdatasync.
+//
+// # Snapshots
+//
+// A snapshot lives in snap.0 or snap.1, which Open creates, empty, together
+// with the log. Compact writes the new snapshot into the file the current
+// slot does not use, never creating a file, then writes the other slot, so a
 // crash at any point leaves a current slot whose snapshot is intact. Freeing
 // ring space never needs ring space, so a full ring can always be emptied.
+// Snapshot returns the state and index that Compact stored together.
 package tinywal
 
 import (
@@ -161,8 +203,21 @@ type WAL struct {
 	busy     bool
 }
 
-// Open opens the WAL in dir, creating it with a ring of capacity bytes if it
-// does not exist. For an existing log, capacity is ignored.
+// Open opens the WAL in dir, creating the directory and the log with a ring
+// of capacity bytes if they do not exist. For an existing log, capacity is
+// ignored.
+//
+// Open first takes the directory lock (see the package comment) and returns
+// ErrLocked if another open WAL holds it. It creates wal.lock if missing and
+// never removes it. A new log is created in the current format, with snap.0
+// and snap.1, and every directory entry it creates is synced before Open
+// returns. It refuses a log written by an older tinywal format, or by a
+// newer version, with ErrUnsupportedFormat before writing anything; there is
+// no automatic upgrade, so to move such a log, read it with the version that
+// wrote it (Snapshot and Replay) and append it to a new log. Open recovers to
+// the last complete Append and starts a new epoch. It returns
+// ErrCorruptHeader or ErrCorruptSnapshot for damage, and wraps OS errors. On
+// any error it releases everything it acquired, the lock included.
 func Open(dir string, capacity int64) (*WAL, error) {
 	created, err := mkdirAll(dir)
 	if err != nil {
@@ -463,7 +518,9 @@ func (w *WAL) recoverTail() {
 }
 
 // Snapshot returns the latest snapshot state and the last index it covers
-// (nil and 0 when there is none). The state must not be modified.
+// (nil and 0 when there is none). The two always belong together: they were
+// stored by one Compact, and become visible in one step, once that Compact's
+// slot is durable. The state must not be modified.
 func (w *WAL) Snapshot() (state []byte, index uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -473,10 +530,15 @@ func (w *WAL) Snapshot() (state []byte, index uint64) {
 
 // Append durably writes records with consecutive indexes and returns the
 // index of the first. All of them share one write and one sync, which they
-// also share with concurrent calls (group commit); a crash can keep a prefix
-// of the records, never a gap. It returns ErrFull when the ring has no room
-// for all of them, and does nothing for an empty batch. Compact or Release
-// frees space.
+// also share with concurrent calls (group commit). A call is atomic: after a
+// crash, recovery keeps all of its records or none of them, also when calls
+// share a flush. A call that returned an error, or whose result was lost, may
+// still be recovered complete, because a failed sync can have persisted it;
+// exactly-once delivery needs deduplication by the caller. It returns
+// ErrFull when the ring has no room for all of them, ErrTooLarge when a
+// record or the batch cannot fit in the ring, and ErrClosed after Close.
+// An empty call returns (0, nil) and does nothing, also after Close. Compact
+// or Release frees space.
 func (w *WAL) Append(records [][]byte) (uint64, error) {
 	if len(records) == 0 {
 		return 0, nil
@@ -611,6 +673,10 @@ func (w *WAL) flush(b *batch, target int) error {
 // Replay calls fn for every live record, in order. data must not be
 // modified, and must not be used after fn returns. Appends wait while
 // Replay runs.
+//
+// fn must not call Append, Compact, Release, Replay or Close on the same WAL:
+// they wait for Replay to finish, so that deadlocks. Snapshot is safe to
+// call. It is not detected.
 func (w *WAL) Replay(fn func(index uint64, data []byte) error) error {
 	if err := w.acquire(); err != nil {
 		return err
@@ -642,7 +708,11 @@ func (w *WAL) Replay(fn func(index uint64, data []byte) error) error {
 
 // Compact durably stores state as the snapshot covering every record up to
 // and including upTo, and frees the ring space of those records. upTo must
-// lie between the first live record minus one and the last appended record.
+// lie between the first live record minus one and the last appended record;
+// it may fall in the middle of an earlier Append call. The state is written
+// into the snapshot file the current slot does not use, which must exist: a
+// missing file is an error, and the WAL stays usable. Snapshot returns the new
+// state only together with its durable slot.
 func (w *WAL) Compact(state []byte, upTo uint64) error {
 	return w.truncate(upTo, state, true)
 }
@@ -716,8 +786,11 @@ func (w *WAL) truncate(upTo uint64, state []byte, snapshot bool) error {
 	return w.commit(b)
 }
 
-// Close waits for running work, including a Compact or Release, and closes
-// the log. Pending and later calls fail with ErrClosed.
+// Close waits for running work, including a Compact, a Release, a flush and
+// a Replay, and closes the log: it releases the mapping, the file, the
+// directory and finally the lock. Calls that start after Close began fail
+// with ErrClosed, and a second Close returns nil. Close must not be called
+// from a Replay callback.
 func (w *WAL) Close() error {
 	// truncMu before mu, as in truncate: a running truncation reads the
 	// mapping and must finish before it is unmapped. Holding truncMu until
