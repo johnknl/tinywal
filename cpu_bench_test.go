@@ -66,9 +66,8 @@ func BenchmarkRecoverTail(b *testing.B) {
 	reportRecords(b, b.N*int(next-1))
 }
 
-// BenchmarkClassifySlot measures classifying a slot block: current format,
-// the old format (only recognised to refuse it) and a never-written block. One
-// op is one classification. It does no I/O.
+// BenchmarkClassifySlot measures classifying a slot block: a current
+// format slot and a never-written block. One op is one classification. It does no I/O.
 func BenchmarkClassifySlot(b *testing.B) {
 	v1 := make([]byte, slotSize)
 	copy(v1, encodeSlot(slot{seq: 3, readIdx: 5, snapIdx: 2, snapLen: 10, epoch: 7}))

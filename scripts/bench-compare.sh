@@ -30,7 +30,6 @@ base_dir=$tmp/base
 
 cleanup() {
 	git -C "$repo" worktree remove --force "$base_dir" >/dev/null 2>&1 || true
-	git -C "$repo" worktree prune
 	rm -rf "$tmp"
 }
 trap cleanup EXIT
