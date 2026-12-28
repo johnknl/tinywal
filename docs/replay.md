@@ -23,7 +23,7 @@ read-only.
 record's index. The live records are those after the last `Compact` or
 `Release` (all of them if you never called either), including records you
 appended since `Open`. After `Compact(state, upTo)` the first record replayed
-is `upTo+1`.
+(if any) is `upTo+1`.
 
 If your function returns an error, `Replay` stops and returns that error
 unchanged. The WAL stays usable.

@@ -51,7 +51,7 @@ and stick to it; mixing them leaves `Snapshot` returning an out-of-date state
 
 `upTo` must refer to a record that is durable, meaning one whose `Append` has
 returned. `Compact` accepts any index from the one just before the first live
-record (this stores a new snapshot and frees nothing) to the last appended
+record (this stores a new snapshot and frees nothing) to the last durable
 record. `Release` accepts the same upper bound; anything at or below the last
 released record is a no-op. Other values return an error that is not one of
 the exported sentinels.
@@ -87,3 +87,8 @@ write; see [Appending](appending.md#after-a-failed-write).
 
 A crash during `Compact` leaves either the old state or the new one, never a
 mix: the previous snapshot is kept until the new one is complete and current.
+If a flush that carries the new slot fails, the WAL becomes unusable and
+whether that slot reached the disk is unknown; a later `Close` writes the
+clean marker at the last successful commit boundary, and the next `Open` still
+sees either the old snapshot or the new one with its corresponding read
+position, checking the committed frames against the marker.

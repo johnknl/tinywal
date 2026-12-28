@@ -32,7 +32,7 @@ import (
 // recovery rules, so they exist only from that revision on and live apart
 // from wal_bench_test.go, which must compile against older revisions.
 
-// BenchmarkRecoverTail measures the recovery walk (recoverTail: header and
+// BenchmarkRecoverTail measures the recovery walk (recoverUnclean: header and
 // checksum checks and BatchEnd tracking) over a completely full ring of
 // 128-byte records. One op is one full walk. It does no I/O, so it is
 // deterministic apart from CPU noise.
@@ -56,7 +56,9 @@ func BenchmarkRecoverTail(b *testing.B) {
 	endAbs, next := w.endAbs, w.next
 
 	for b.Loop() {
-		w.recoverTail()
+		if err = w.recoverUnclean(); err != nil {
+			b.Fatal(err)
+		}
 	}
 
 	if w.endAbs != endAbs || w.next != next {

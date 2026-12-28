@@ -102,6 +102,7 @@ func TestRecoveryKeepsWholeCalls(t *testing.T) {
 
 	t.Run("E torn", func(t *testing.T) {
 		dir := setup(t)
+		markUnclean(t, dir)
 		flipByte(t, filepath.Join(dir, logName), frameAt(4)+oneByteFrame-1)
 
 		w := mustOpen(t, dir)
@@ -118,6 +119,7 @@ func TestRecoveryKeepsWholeCalls(t *testing.T) {
 
 	t.Run("last call lacks its end", func(t *testing.T) {
 		dir := setup(t)
+		markUnclean(t, dir)
 
 		// F is valid but without BatchEnd, as if the call was never finished.
 		patchFrame(t, filepath.Join(dir, logName), frameAt(5), func(f []byte) { f[7] &^= 0x80 })
@@ -139,6 +141,7 @@ func TestTornCallRecoversNothing(t *testing.T) {
 
 		appendCall(t, w, "A", "B", "C")
 		w.Close()
+		markUnclean(t, dir)
 
 		flipByte(t, filepath.Join(dir, logName), frameAt(k)+oneByteFrame-1)
 
@@ -165,6 +168,7 @@ func TestTornCallDoesNotComeBack(t *testing.T) {
 	appendCall(t, w, "c", "d")
 	appendCall(t, w, "e", "f")
 	w.Close()
+	markUnclean(t, dir)
 
 	// d is torn; e and f stay intact behind it.
 	flipByte(t, filepath.Join(dir, logName), frameAt(3)+oneByteFrame-1)
@@ -215,6 +219,7 @@ func TestReadPositionInsideCall(t *testing.T) {
 			}
 
 			w.Close()
+			markUnclean(t, dir)
 
 			// With the later call torn, the rest of the first one stays.
 			flipByte(t, filepath.Join(dir, logName), frameAt(4)+oneByteFrame-1)
@@ -300,6 +305,7 @@ func TestOtherHighLengthBitsAreInvalid(t *testing.T) {
 		mustAppend(t, w, "a")
 		mustAppend(t, w, "b")
 		w.Close()
+		markUnclean(t, dir)
 
 		patchFrame(t, filepath.Join(dir, logName), frameAt(1), func(f []byte) {
 			binary.LittleEndian.PutUint32(f[4:], binary.LittleEndian.Uint32(f[4:])|1<<bit)
@@ -322,6 +328,7 @@ func TestHugeLengthFieldWithBatchEnd(t *testing.T) {
 	mustAppend(t, w, "a")
 	mustAppend(t, w, "b")
 	w.Close()
+	markUnclean(t, dir)
 
 	f, err := os.OpenFile(filepath.Join(dir, logName), os.O_RDWR, 0)
 	if err != nil {
@@ -353,6 +360,7 @@ func TestCallDoesNotSpanEpochs(t *testing.T) {
 	w.Close()
 
 	mustOpen(t, dir).Close() // the slot's epoch is 2 now
+	markUnclean(t, dir)
 
 	// Give c, the end of the call that b opens, epoch 2 by hand: the slot
 	// allows it, but a call cannot span an epoch change.

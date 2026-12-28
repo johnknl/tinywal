@@ -33,6 +33,8 @@
 // users on one host and a local file system, not against other programs and
 // not on network file systems where flock is not honoured. The directory
 // holds wal.log, snap.0, snap.1 and wal.lock, and none of them may be deleted.
+// The lock file also stores a small checksummed clean-close marker written by
+// a successful Close; it does not affect flock.
 //
 // # Format
 //
@@ -69,25 +71,49 @@
 // crc covers everything after itself, the flag included. Frames are
 // contiguous and wrap byte by byte past the end of the ring.
 //
+// A successful Close writes a clean-close marker at the start of wal.lock:
+//
+//	crc32c(4) | magic(4) = "TWCL" | version(4) = 1 | epoch(4) |
+//	endAbs(8) | endIdx(8)
+//
+// The crc covers bytes 4 to 31, and endAbs/endIdx identify the last
+// successfully committed record. A marker is ignored when it is short,
+// damaged, of another version, or has an epoch different from the current
+// slot.
+//
 // # Recovery
 //
-// Open walks from the current slot's read position and accepts frames with
-// a good crc, the right generation and index, no flag but BatchEnd, and an
-// epoch that is no lower than the frame before and no higher than the slot's.
-// The write position is the committed boundary: just past the last frame with
-// BatchEnd. Valid frames behind it belong to a call that did not complete;
-// they are discarded, and a new call overwrites them. Leftovers from earlier
-// trips around the ring have an older generation; leftovers of a call torn
-// by a crash have an older epoch, because every Open starts a new epoch and
-// stores it in a slot first, and no call spans an epoch change. So after a
-// crash the log holds a prefix of whole Append calls, without gaps.
+// A successful Close writes a checksummed clean marker into wal.lock, holding
+// the session epoch and the position just past the last successfully
+// committed record. Open accepts that marker only for the current slot's
+// epoch. With it, Open verifies every frame from the slot's read position to
+// the marker's end and fails with ErrCorruptLog on any invalid frame; bytes
+// after the marker are ignored. The marker does not change the locking.
+//
+// Without a matching clean marker, Open assumes an abnormal termination. It
+// walks from the current slot's read position and accepts frames with a good
+// crc, the right generation and index, no flag but BatchEnd, and an epoch
+// that is no lower than the frame before and no higher than the slot's. The
+// default recovery policy trims at the first invalid frame: the write
+// position is just past the last frame with BatchEnd, valid frames behind it
+// belong to a call that did not complete, and a new call overwrites them.
+// With RecoveryFailClosed in OpenOptions, an invalid frame on that path makes
+// Open fail with ErrCorruptLog instead. A log that Open has just created has
+// nothing to recover and opens under either policy. Leftovers from earlier
+// trips around the ring have an older generation; leftovers of a call torn by
+// a crash have an older epoch, because every Open starts a new epoch and
+// stores it in a slot first, and no call spans an epoch change.
 //
 // A crash can persist, in any subset and order, bytes that were written but
 // not yet synced, at sector granularity. A call whose Append returned an
-// error, or whose result was lost, may still be recovered complete. Damage to
-// bytes that were already synced is detected only as the end of the log: the
-// records after it are dropped silently, because a bit flip cannot be told
-// from a torn tail. The guarantees assume that the device honours fdatasync.
+// error, or whose result was lost, may still be recovered complete if the
+// process does not close cleanly afterwards. Without a clean marker, damage
+// to bytes that were already synced cannot be told from a torn tail, so the
+// default policy drops it silently; fail-closed recovery refuses instead, but
+// then any unclean termination normally ends at an invalid frame and needs
+// deliberate recovery. If the marker itself is lost, damaged or not written,
+// the same fallback applies. The guarantees assume that the device honours
+// fdatasync.
 //
 // # Snapshots
 //
@@ -146,15 +172,46 @@ var (
 	ErrCorruptHeader = errors.New("tinywal: corrupt header")
 	// ErrCorruptSnapshot is returned by Open when the current snapshot fails its checksum.
 	ErrCorruptSnapshot = errors.New("tinywal: corrupt snapshot")
+	// ErrCorruptLog is returned by Open when a frame in the committed range
+	// declared by a clean-close marker is invalid or does not match its
+	// endpoint, or when fail-closed recovery meets an invalid frame without
+	// a clean-close marker.
+	ErrCorruptLog = errors.New("tinywal: corrupt log")
 	// ErrLocked is returned by Open when another open WAL, in this process or
 	// another, holds the directory.
 	ErrLocked = errors.New("tinywal: directory is in use by another WAL")
 	// ErrUnsupportedFormat is returned by Open for a log written by an older
-	// tinywal format, or by a newer version. Nothing on disk was changed.
+	// tinywal format, or by a newer version. Nothing in the log or snapshots
+	// was changed.
 	ErrUnsupportedFormat = errors.New("tinywal: unsupported log format")
 
 	crcTable = crc32.MakeTable(crc32.Castagnoli)
 )
+
+// RecoveryPolicy selects what Open does with an invalid frame when there is
+// no matching clean-close marker. A valid clean marker always makes an
+// invalid frame in the committed range an ErrCorruptLog.
+type RecoveryPolicy uint8
+
+const (
+	// RecoveryTrim treats the first invalid frame as the end of an unclean
+	// log, keeps the prefix through the last BatchEnd, and discards the rest.
+	// It is the default and allows automatic recovery after a crash.
+	RecoveryTrim RecoveryPolicy = iota
+	// RecoveryFailClosed returns ErrCorruptLog when an unclean log contains
+	// an invalid frame and still drops valid frames of an unfinished Append
+	// that reach the end of the ring. Since an unclean log normally ends with
+	// invalid bytes, this usually requires deliberate recovery with
+	// RecoveryTrim. A newly created log opens normally.
+	RecoveryFailClosed
+)
+
+// OpenOptions configures Open. The zero value is the default behaviour.
+type OpenOptions struct {
+	// Recovery is the policy for an abnormal termination, identified by the
+	// absence of a matching clean-close marker. The zero value is RecoveryTrim.
+	Recovery RecoveryPolicy
+}
 
 // slot is the durable pointer to the live part of the log.
 type slot struct {
@@ -187,7 +244,7 @@ type WAL struct {
 	f        *os.File
 	open     *batch
 	root     *os.Root
-	lock     *os.File // holds the directory lock until Close
+	lock     *os.File // holds the directory lock and clean marker until Close
 	cond     sync.Cond
 	scratch  []byte
 	snapData []byte
@@ -202,6 +259,7 @@ type WAL struct {
 	mu       sync.Mutex
 	truncMu  sync.Mutex // serializes Compact, Release and Close; taken before mu
 	busy     bool
+	policy   RecoveryPolicy
 }
 
 // Open opens the WAL in dir, creating the directory and the log with a ring
@@ -214,14 +272,31 @@ type WAL struct {
 // and snap.1. Every Open, for an existing log too, syncs the directory entries
 // on the path to the log before it returns, so that an interrupted earlier
 // Open cannot leave an acknowledged log in the cache only. That costs one
-// directory sync per path component. It refuses a log written by an older tinywal format, or by a
-// newer version, with ErrUnsupportedFormat before writing anything; there is
-// no automatic upgrade, so to move such a log, read it with the version that
-// wrote it (Snapshot and Replay) and append it to a new log. Open recovers to
-// the last complete Append and starts a new epoch. It returns
-// ErrCorruptHeader or ErrCorruptSnapshot for damage, and wraps OS errors. On
-// any error it releases everything it acquired, the lock included.
+// directory sync per path component. It refuses a log written by an older
+// tinywal format, or by a newer version, with ErrUnsupportedFormat before
+// writing anything to the log or snapshots (wal.lock may already have been
+// created); there is no automatic upgrade, so to move such a log, read it
+// with the version that wrote it (Snapshot and Replay) and append it to a
+// new log. Open recovers to the last complete Append and starts a new epoch.
+// With a matching clean-close marker it verifies every committed frame and
+// fails with ErrCorruptLog on any damage. It returns ErrCorruptHeader,
+// ErrCorruptSnapshot or ErrCorruptLog for damage, and wraps OS errors. On any
+// error it releases everything it acquired, the lock included.
+//
+// Open uses the default OpenOptions, which trims an invalid tail when no
+// clean-close marker matches. Use OpenWithOptions to choose fail-closed
+// recovery.
 func Open(dir string, capacity int64) (*WAL, error) {
+	return OpenWithOptions(dir, capacity, OpenOptions{})
+}
+
+// OpenWithOptions is Open with explicit options. It fails before touching
+// disk when opts contains an unknown recovery policy.
+func OpenWithOptions(dir string, capacity int64, opts OpenOptions) (*WAL, error) {
+	if opts.Recovery != RecoveryTrim && opts.Recovery != RecoveryFailClosed {
+		return nil, fmt.Errorf("tinywal: unknown recovery policy %d", opts.Recovery)
+	}
+
 	// One resolved identity for creating, opening and syncing: Clean would
 	// differ from the OS where a symlink precedes "..".
 	if err := mkdirAll(dir); err != nil {
@@ -243,12 +318,10 @@ func Open(dir string, capacity int64) (*WAL, error) {
 		return nil, errors.Join(err, root.Close())
 	}
 
-	w, err := open(root, capacity, syncPaths(dir))
+	w, err := open(root, lock, capacity, syncPaths(dir), opts.Recovery)
 	if err != nil {
 		return nil, errors.Join(err, root.Close(), lock.Close())
 	}
-
-	w.lock = lock
 
 	return w, nil
 }
@@ -342,22 +415,25 @@ func syncPaths(dir string) []string {
 	return paths
 }
 
-func open(root *os.Root, capacity int64, namespace []string) (*WAL, error) {
+func open(root *os.Root, lock *os.File, capacity int64, namespace []string, policy RecoveryPolicy) (*WAL, error) {
 	f, err := root.OpenFile(logName, os.O_RDWR, filePerm)
+	fresh := false
+
 	if errors.Is(err, os.ErrNotExist) {
 		// create syncs the namespace itself.
 		f, err = create(root, capacity, namespace)
 		namespace = nil
+		fresh = true
 	}
 
 	if err != nil {
 		return nil, err
 	}
 
-	w := &WAL{root: root, f: f, open: &batch{}}
+	w := &WAL{root: root, f: f, lock: lock, policy: policy, open: &batch{}}
 	w.cond.L = &w.mu
 
-	if err = w.load(namespace); err != nil {
+	if err = w.load(namespace, fresh); err != nil {
 		return nil, errors.Join(err, unmap(w.mapped), f.Close())
 	}
 
@@ -449,7 +525,7 @@ func create(root *os.Root, capacity int64, syncAfterCreate []string) (*os.File, 
 // that an earlier, interrupted Open created may be visible in the cache
 // only, and nothing may be acknowledged until its entries are durable. It
 // never removes the log.
-func (w *WAL) load(namespace []string) error {
+func (w *WAL) load(namespace []string, fresh bool) error {
 	fi, err := w.f.Stat()
 	if err != nil {
 		return err
@@ -503,7 +579,25 @@ func (w *WAL) load(namespace []string) error {
 		return err
 	}
 
-	w.recoverTail()
+	if fresh {
+		// A log this Open has just created has no records to recover.
+		w.setRecovered(w.slot.readAbs, w.slot.readIdx-1)
+	} else {
+		marker, ok, err := readCleanMarker(w.lock)
+		if err != nil {
+			return err
+		}
+
+		if ok && marker.epoch == w.slot.epoch {
+			err = w.recoverClean(marker)
+		} else {
+			err = w.recoverUnclean()
+		}
+
+		if err != nil {
+			return err
+		}
+	}
 
 	// Persist the new epoch before any frame uses it, so every frame ever
 	// written has an epoch no higher than a slot that is durable.
@@ -543,27 +637,89 @@ func (w *WAL) loadSnapshot() error {
 	return nil
 }
 
-// recoverTail walks the frames from the read position and sets the write
-// position after the last complete Append: the committed boundary, which
-// moves past each frame that carries BatchEnd. Valid frames beyond it belong
-// to a call that was not completed and are discarded; the next appends
-// overwrite them, and their older epoch keeps them from coming back.
-func (w *WAL) recoverTail() {
+// recoverClean verifies every frame up to the clean marker's endpoint and
+// ignores the bytes after it. Any invalid frame or endpoint mismatch is
+// corruption, never a tail to trim.
+func (w *WAL) recoverClean(m cleanMarker) error {
 	abs, idx := w.slot.readAbs, w.slot.readIdx
-	commitAbs, commitIdx := abs, idx
-	limit := w.slot.readAbs + w.ring.size
+	limit := abs + w.ring.size
+
+	if m.endAbs < abs || m.endAbs > limit || m.endIdx+1 < idx || m.endIdx == math.MaxUint64 {
+		return fmt.Errorf("%w: clean marker ends outside the live range at absolute offset %d (record index %d)",
+			ErrCorruptLog, m.endAbs, m.endIdx)
+	}
 
 	var epoch uint32
 
-	for {
+	callEnd := abs
+	lastEnd := true
+
+	for abs < m.endAbs {
+		h, ok := w.ring.header(abs)
+		if !ok || abs+h.size() > m.endAbs || abs+h.size() > limit ||
+			h.gen != abs/w.ring.size || h.idx != idx ||
+			h.epoch < epoch || h.epoch > w.slot.epoch || !w.ring.checksumOK(abs, h) {
+			return w.corruptAt(abs, idx)
+		}
+
+		// No call spans an epoch change.
+		if h.epoch > epoch && abs > callEnd {
+			return w.corruptAt(abs, idx)
+		}
+
+		epoch = h.epoch
+		abs += h.size()
+		idx++
+		lastEnd = h.end
+
+		if h.end {
+			callEnd = abs
+		}
+	}
+
+	if abs != m.endAbs || idx != m.endIdx+1 {
+		return fmt.Errorf("%w: clean marker ends at absolute offset %d (after record %d), "+
+			"scan reached offset %d (next record %d)", ErrCorruptLog, m.endAbs, m.endIdx, abs, idx)
+	}
+
+	if idx != w.slot.readIdx && !lastEnd {
+		return fmt.Errorf("%w: clean marker ends after an incomplete Append at absolute offset %d (record index %d)",
+			ErrCorruptLog, abs, idx-1)
+	}
+
+	w.setRecovered(m.endAbs, m.endIdx)
+
+	return nil
+}
+
+// recoverUnclean is the recovery walk without a matching clean marker. It
+// moves the committed boundary past each valid frame with BatchEnd. The
+// default policy discards a trailing incomplete call and everything after the
+// first invalid frame; fail-closed recovery rejects an invalid frame instead.
+func (w *WAL) recoverUnclean() error {
+	abs, idx := w.slot.readAbs, w.slot.readIdx
+	commitAbs, commitIdx := abs, idx
+	limit := abs + w.ring.size
+
+	var epoch uint32
+
+	for abs < limit {
 		h, ok := w.ring.header(abs)
 		if !ok || abs+h.size() > limit || h.gen != abs/w.ring.size || h.idx != idx ||
 			h.epoch < epoch || h.epoch > w.slot.epoch || !w.ring.checksumOK(abs, h) {
+			if w.policy == RecoveryFailClosed {
+				return w.corruptAt(abs, idx)
+			}
+
 			break
 		}
 
 		// No call spans an epoch change.
 		if h.epoch > epoch && abs > commitAbs {
+			if w.policy == RecoveryFailClosed {
+				return w.corruptAt(abs, idx)
+			}
+
 			break
 		}
 
@@ -576,8 +732,18 @@ func (w *WAL) recoverTail() {
 		}
 	}
 
-	w.endAbs, w.durAbs = commitAbs, commitAbs
-	w.next, w.durIdx = commitIdx, commitIdx-1
+	w.setRecovered(commitAbs, commitIdx-1)
+
+	return nil
+}
+
+func (w *WAL) corruptAt(abs, idx uint64) error {
+	return fmt.Errorf("%w: invalid frame at absolute offset %d (record index %d)", ErrCorruptLog, abs, idx)
+}
+
+func (w *WAL) setRecovered(abs, lastIdx uint64) {
+	w.endAbs, w.durAbs = abs, abs
+	w.next, w.durIdx = lastIdx+1, lastIdx
 }
 
 // Snapshot returns the latest snapshot state and the last index it covers
@@ -850,10 +1016,15 @@ func (w *WAL) truncate(upTo uint64, state []byte, snapshot bool) error {
 }
 
 // Close waits for running work, including a Compact, a Release, a flush and
-// a Replay, and closes the log: it releases the mapping, the file, the
-// directory and finally the lock. Calls that start after Close began fail
-// with ErrClosed, and a second Close returns nil. Close must not be called
-// from a Replay callback.
+// a Replay, and closes the log: it writes and syncs a clean-close marker in
+// wal.lock, then releases the mapping, the file, the directory and finally
+// the lock. The marker covers the last successful commit (not records of a
+// failed or interrupted write), so a later Open verifies that committed
+// prefix strictly and ignores anything after it. If writing or syncing the
+// marker fails, Close reports that error and tries to remove the marker, so
+// the next Open falls back to unclean recovery as if Close had not been
+// called. Calls that start after Close began fail with ErrClosed, and a
+// second Close returns nil. Close must not be called from a Replay callback.
 func (w *WAL) Close() error {
 	// truncMu before mu, as in truncate: a running truncation reads the
 	// mapping and must finish before it is unmapped. Holding truncMu until
@@ -871,11 +1042,14 @@ func (w *WAL) Close() error {
 		return nil
 	}
 
+	marker := cleanMarker{epoch: w.slot.epoch, endAbs: w.durAbs, endIdx: w.durIdx}
 	w.err = ErrClosed
 	w.cond.Broadcast()
 	w.mu.Unlock()
 
-	return errors.Join(unmap(w.mapped), w.f.Close(), w.root.Close(), w.lock.Close())
+	markerErr := writeCleanMarker(w.lock, marker)
+
+	return errors.Join(markerErr, unmap(w.mapped), w.f.Close(), w.root.Close(), w.lock.Close())
 }
 
 // acquire takes the busy slot, excluding flushes, for exclusive access.

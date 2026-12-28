@@ -17,10 +17,18 @@ When `Append` returns `nil`, all of its records have been written and synced
 to stable storage. There is no separate flush call and nothing buffered in the
 WAL that `Close` would have to write.
 
+A successful `Close` writes and syncs a checksummed clean-close marker in
+`wal.lock`, recording the last successful commit. This is not a flush of
+records; it lets a later `Open` distinguish a clean close from an abnormal
+termination and verify committed records instead of trimming them. If writing
+or syncing the marker fails, `Close` returns that error and the next `Open`
+falls back to recovery without a marker. See [Recovery](recovery.md).
+
 After a crash, a call is recovered whole or not at all, also when it shared a
 group commit with other calls; see [Recovery](recovery.md#what-survives-a-crash).
-That includes calls that returned an error: they may still turn up after a
-restart, so deduplicate on your side if you need exactly-once processing.
+If the process does not close cleanly, that includes a call whose write or
+sync failed, or whose result was lost: it may still turn up after a restart,
+so deduplicate on your side if you need exactly-once processing.
 
 Appended records are visible to `Replay` right away.
 
@@ -45,17 +53,18 @@ then goes through on its own.
 
 ## Errors
 
-`Append` can refuse a batch in these ways, and the batch is accepted or
-refused as a whole: if it is refused, none of its records are written.
+`Append` can refuse a batch before writing anything:
 
 - `ErrTooLarge`: a record is over 64 MiB, or the whole batch is larger than
   the ring. It can never fit, whatever you release.
 - `ErrFull`: the ring has no room for the whole batch right now. `Compact` or
   `Release` frees space.
 - `ErrClosed`: the WAL was closed. Nothing was written.
-- Any other error: the write or sync failed, see
-  [After a failed write](#after-a-failed-write). Whether the records reached
-  the disk is unknown.
+
+A batch rejected with one of these errors is not written at all. Any other
+error means the write or sync failed, see
+[After a failed write](#after-a-failed-write). Whether the records reached the
+disk is unknown; after recovery the call is kept whole or not at all.
 
 ```go
 first, err := w.Append(batch)
@@ -96,9 +105,18 @@ snapshot file inside `Compact` is different: `Compact` returns that error, the
 log is unchanged and stays usable. See [Compaction](compaction.md#when-compact-fails).
 
 The error does not tell you whether the records of the failed flush reached
-the disk. They may or may not be there after you reopen, and a call is then
-there whole or not at all. Records whose
-`Append` returned `nil` earlier are unaffected.
+the disk. What a later `Open` sees depends on how this session ends:
 
-The same goes for a crash: records of an `Append` that did not return may or
-may not be in the log after a restart. See [Recovery](recovery.md).
+- If you call `Close` and it succeeds, the clean-close marker records the last
+  successful commit boundary, before the failed flush. The next `Open` checks
+  that committed prefix strictly and ignores the failed call's bytes even if
+  they reached the disk. The failed call is then gone.
+- If the process crashes before closing, or `Close` fails to write or sync the
+  marker, there is no clean marker. Recovery without a marker can keep or drop
+  the failed call as a whole, depending on whether its final `BatchEnd` frame
+  survived.
+
+Records whose `Append` returned `nil` earlier are unaffected. The same
+uncertainty applies to a call whose result you never saw because of a crash:
+its records may or may not be in the log after a restart. See
+[Recovery](recovery.md).

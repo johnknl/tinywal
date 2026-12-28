@@ -50,9 +50,20 @@ The source is in [`docs/`](docs/index.md) and is built with
 
 Note that this version writes a versioned on-disk format. There is no
 automatic upgrade yet: a log written by a previous version of tinywal cannot
-be opened (`Open` returns `ErrUnsupportedFormat` and changes nothing). To move
-it, read it with the old version (`Snapshot` plus `Replay`) and append it to a
-new log. See [Recovery](docs/recovery.md#format-version).
+be opened (`Open` returns `ErrUnsupportedFormat` and changes nothing in the log
+or snapshots, though it may create `wal.lock`). To move it, read it with the
+old version (`Snapshot` plus `Replay`) and append it to a new log. See
+[Recovery](docs/recovery.md#format-version).
+
+Recovery distinguishes a clean close from an abnormal termination. A
+successful `Close` writes a small checksummed marker into `wal.lock`; with it,
+a later `Open` fails with `ErrCorruptLog` if any committed record is damaged
+instead of trimming the log. After an abnormal termination (or if the marker
+is lost or damaged), `Open` trims at the first invalid frame by default;
+`OpenWithOptions` with `RecoveryFailClosed` returns `ErrCorruptLog` instead, at
+the cost of normally refusing any unclean shutdown until you recover
+deliberately with the default policy. `Close` adds one sync for the marker; no
+sync is added to `Append`. See [Recovery](docs/recovery.md).
 
 Only one WAL can be open on a directory (`ErrLocked`); the directory also
 holds a `wal.lock` file that must not be deleted.

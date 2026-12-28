@@ -52,9 +52,13 @@ What happens here:
   your in-memory state.
 - `Append` takes a batch of records, gives them consecutive indexes and
   returns the index of the first one.
-- `Close` waits for running work, then releases the file and the directory
-  lock. Appended records are already durable, so nothing is lost if the
-  process dies without calling it.
+- `Close` waits for running work, writes and syncs a clean-close marker in
+  `wal.lock` so a later `Open` can verify the committed records instead of
+  trimming them, then releases the file and the directory lock. Appended
+  records are already durable, so acknowledged records are not lost if the
+  process dies without calling it; without a clean close the next `Open`
+  assumes an abnormal termination and trims an invalid tail by default. See
+  [Recovery](recovery.md).
 
 A log that is only appended to eventually fills up. Add `Compact` or
 `Release` calls to your program: see [Compaction](compaction.md).

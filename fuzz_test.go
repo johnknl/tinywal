@@ -322,7 +322,7 @@ func FuzzCorruption(f *testing.F) {
 // isRecoveryError reports whether err is a refusal that damage can cause.
 func isRecoveryError(err error) bool {
 	return errors.Is(err, ErrCorruptHeader) || errors.Is(err, ErrCorruptSnapshot) ||
-		errors.Is(err, ErrUnsupportedFormat)
+		errors.Is(err, ErrCorruptLog) || errors.Is(err, ErrUnsupportedFormat)
 }
 
 // overlaps reports whether [off, off+n) intersects [start, start+size).

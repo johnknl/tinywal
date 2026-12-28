@@ -50,19 +50,28 @@ yourself; they explain why `Open` can always find the log's state again.
 
 **Epochs.** Every `Open` starts a new *epoch* and records it durably before
 anything is appended. Records carry the epoch they were written in. Recovery
-uses epochs, together with a checksum on every record, to tell valid records
-from leftovers of earlier laps around the ring or of a write cut short by a
-crash. See [Recovery](recovery.md).
+uses generations to reject leftovers from earlier laps around the ring,
+epochs together with the end-of-call mark to handle writes cut short by a
+crash, and checksums to detect damage. See [Recovery](recovery.md).
+
+**Clean close and recovery.** A successful `Close` writes a checksummed
+clean-close marker into `wal.lock` with the session epoch and the position of
+the last successful commit. On the next `Open`, a matching marker makes any
+damage in the committed records fail with `ErrCorruptLog` rather than being
+trimmed. Without a matching marker (after an abnormal termination, or if the
+marker is lost or damaged), `Open` by default trims at the first invalid
+frame; `OpenWithOptions` with `RecoveryFailClosed` can return `ErrCorruptLog`
+instead. See [Recovery](recovery.md).
 
 **Atomic `Append`.** The last record of every `Append` call carries an
 end-of-call mark (the *BatchEnd* bit in its header). Recovery keeps records
-only up to the last such mark, so after a crash the log holds whole `Append`
-calls only.
+only up to the last such mark reached during recovery, so a crash keeps or
+discards each `Append` call as a whole.
 
 **One owner.** `Open` locks `wal.lock` in the directory, so only one WAL is
-open on a directory at a time. The directory holds `wal.log`, `snap.0`,
-`snap.1` and `wal.lock`; none of them may be deleted. See
-[Configuration](configuration.md).
+open on a directory at a time; `wal.lock` also stores the clean-close marker.
+The directory holds `wal.log`, `snap.0`, `snap.1` and `wal.lock`; none of them
+may be deleted. See [Configuration](configuration.md).
 
 **Group commit.** Concurrent `Append` calls share a single write and a
 single sync, so throughput grows with the number of concurrent writers.

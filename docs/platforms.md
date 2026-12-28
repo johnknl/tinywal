@@ -18,9 +18,17 @@ Every durable write ends in a sync of the file:
   (On macOS, Go's `Sync` asks the drive to flush its cache with
   `F_FULLFSYNC`.)
 
-The directory is also synced when `wal.log` is created, and `Open` syncs the
-directories it creates or that lead to a new log, so the new names are
-durable.
+`Close` also writes the 32-byte clean-close marker into `wal.lock` and syncs
+that file with `fdatasync` (or `fsync` where needed). This is one extra sync
+on `Close`; the append, compaction and release paths never sync `wal.lock`.
+The write grows `wal.lock` from empty to the marker size on the first clean
+close, and `fdatasync` covers the size metadata needed to read it back.
+
+Directory entries are made durable too: creating a log syncs its directory and
+every ancestor directory, and every `Open` of an existing log likewise syncs
+the log's directory and all ancestors (one directory sync per path component)
+before returning. Directory entries left behind by an interrupted earlier
+`Open` are durable too.
 
 tinywal's durability promise ("durable when `Append` returns") is only as
 strong as the storage's: if the file system or device acknowledges syncs
@@ -31,6 +39,9 @@ without writing to stable storage, records can still be lost.
 The directory lock (`flock` on `wal.lock`) needs a local file system. On
 network or FUSE file systems it may not be honoured, or may be local to one
 host; there, tinywal cannot stop two openers from overwriting each other.
-The log file is mapped and also written through ordinary file writes, so it
-needs a file system that supports `mmap` of regular files. Performance figures
-in this documentation were measured on ext4; see [Performance](performance.md).
+`wal.lock` also carries the clean-close marker; if a file system loses or
+corrupts its contents, reopening falls back to recovery without a marker (see
+[Recovery](recovery.md)). The log file is mapped and also written through
+ordinary file writes, so it needs a file system that supports `mmap` of
+regular files. Performance figures in this documentation were measured on
+ext4; see [Performance](performance.md).

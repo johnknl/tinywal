@@ -22,13 +22,92 @@
 package tinywal
 
 import (
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
+	"io"
 	"os"
 
 	"golang.org/x/sys/unix"
 )
 
 const lockName = "wal.lock"
+
+// The lock file also holds the marker a clean Close writes. It is advisory
+// data for Open, protected by the same lock, and never changes the locking.
+const (
+	cleanMarkerLen     = 32
+	cleanMarkerMagic   = "TWCL"
+	cleanMarkerVersion = 1
+)
+
+// cleanMarker records that a session closed cleanly and where its committed
+// records end. A missing, torn or mismatched marker means the previous
+// session did not close cleanly.
+type cleanMarker struct {
+	epoch  uint32
+	endAbs uint64
+	endIdx uint64
+}
+
+func encodeCleanMarker(m cleanMarker) []byte {
+	b := make([]byte, 4, cleanMarkerLen)
+	b = append(b, cleanMarkerMagic...)
+	b = binary.LittleEndian.AppendUint32(b, cleanMarkerVersion)
+	b = binary.LittleEndian.AppendUint32(b, m.epoch)
+	b = binary.LittleEndian.AppendUint64(b, m.endAbs)
+	b = binary.LittleEndian.AppendUint64(b, m.endIdx)
+	binary.LittleEndian.PutUint32(b, crc32.Checksum(b[4:], crcTable))
+
+	return b
+}
+
+func readCleanMarker(f *os.File) (cleanMarker, bool, error) {
+	b := make([]byte, cleanMarkerLen)
+
+	n, err := f.ReadAt(b, 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return cleanMarker{}, false, err
+	}
+
+	if n != len(b) ||
+		string(b[4:8]) != cleanMarkerMagic ||
+		binary.LittleEndian.Uint32(b[8:]) != cleanMarkerVersion ||
+		crc32.Checksum(b[4:], crcTable) != binary.LittleEndian.Uint32(b) {
+		return cleanMarker{}, false, nil
+	}
+
+	return cleanMarker{
+		epoch:  binary.LittleEndian.Uint32(b[12:]),
+		endAbs: binary.LittleEndian.Uint64(b[16:]),
+		endIdx: binary.LittleEndian.Uint64(b[24:]),
+	}, true, nil
+}
+
+func writeCleanMarker(f *os.File, m cleanMarker) error {
+	if _, err := f.WriteAt(encodeCleanMarker(m), 0); err != nil {
+		discardCleanMarker(f)
+
+		return err
+	}
+
+	if err := datasync(f); err != nil {
+		// The marker may have reached the file even though its sync failed.
+		// Remove it when possible so that a later Open does not mistake this
+		// failed Close for a clean one.
+		discardCleanMarker(f)
+
+		return err
+	}
+
+	return nil
+}
+
+func discardCleanMarker(f *os.File) {
+	if f.Truncate(0) == nil {
+		_ = datasync(f)
+	}
+}
 
 // lockDir takes the exclusive directory lock: an flock on wal.lock, which is
 // created when missing and never removed. flock locks belong to the open file

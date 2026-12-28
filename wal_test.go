@@ -78,6 +78,16 @@ func collect(t *testing.T, w *WAL) string {
 	return fmt.Sprint(out)
 }
 
+// markUnclean removes the clean-close marker, as if the previous session had
+// terminated abnormally.
+func markUnclean(t *testing.T, dir string) {
+	t.Helper()
+
+	if err := os.WriteFile(filepath.Join(dir, lockName), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // flipByte inverts one byte of a file in dir at off.
 func flipByte(t *testing.T, path string, off int64) {
 	t.Helper()
@@ -129,6 +139,7 @@ func TestTornBatchDoesNotComeBack(t *testing.T) {
 	mustAppend(t, w, "torn")
 	mustAppend(t, w, "stale")
 	w.Close()
+	markUnclean(t, dir)
 
 	// Corrupt the last data byte of record 2; record 3 stays intact behind it.
 	flipByte(t, filepath.Join(dir, logName), headerSize+frameHdrLen+2+frameHdrLen+3)

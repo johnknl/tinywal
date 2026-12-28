@@ -463,6 +463,7 @@ func TestHugeLengthField(t *testing.T) {
 	mustAppend(t, w, "a")
 	mustAppend(t, w, "b")
 	w.Close()
+	markUnclean(t, dir)
 
 	f, err := os.OpenFile(filepath.Join(dir, logName), os.O_RDWR, 0)
 	if err != nil {
