@@ -40,9 +40,12 @@ Runnable examples are in [`example_test.go`](example_test.go).
 
 ## Documentation
 
-The full documentation (concepts, quick start, appending and group commit,
-replay, compaction, the recovery and failure model, configuration, limits and
-caveats, platform notes) is in [`docs/`](docs/index.md) and built with
+The full documentation is published at
+<https://johnknl.github.io/tinywal/>. It covers concepts, quick start,
+appending and group commit, replay, compaction, the recovery and failure model,
+configuration, limits and caveats, platform notes and performance.
+
+The source is in [`docs/`](docs/index.md) and is built with
 [MkDocs](https://www.mkdocs.org/): `make docs` serves it locally with live reload.
 
 Note that this version writes a versioned on-disk format. There is no
