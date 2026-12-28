@@ -1,5 +1,7 @@
 site_name: tinywal
 site_description: A minimal write-ahead log for Go
+repo_url: https://github.com/johnknl/tinywal
+repo_name: johnknl/tinywal
 theme:
   name: material
 markdown_extensions:
