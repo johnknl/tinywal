@@ -13,8 +13,8 @@ up.
 go get github.com/johnknl/tinywal
 ```
 
-tinywal needs Go 1.27 and a Unix-like operating system. See
-[Platform notes](platforms.md).
+tinywal needs Go 1.27. It is tested on Linux and macOS; mileage may vary on
+the BSDs, and Windows does not work. See [Platform notes](platforms.md).
 
 ## Concepts
 

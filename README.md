@@ -8,7 +8,8 @@ storage.
 go get github.com/johnknl/tinywal
 ```
 
-Requires Go 1.27 and a Unix-like operating system.
+Requires Go 1.27. Tested on Linux and macOS; mileage may vary on the BSDs.
+Windows does not work.
 
 ## Usage
 

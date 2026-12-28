@@ -2,9 +2,16 @@
 
 ## Supported systems
 
-tinywal needs a Unix-like operating system: the log is memory-mapped with
-`mmap` through `golang.org/x/sys/unix`. Windows is not supported. It needs Go
-1.27.
+tinywal is tested on Linux and macOS. Mileage may vary on the BSDs. Windows
+does not work: the log is memory-mapped with `mmap` and locked with `flock`
+through `golang.org/x/sys/unix`. It needs Go 1.27.
+
+## Memory-mapped reads
+
+!!! warning "I/O errors can kill the process"
+    The log is read through a memory mapping. If it cannot be read, for example
+    because of a failing disk or a truncated `wal.log`, the process receives
+    `SIGBUS` and crashes instead of getting an error.
 
 ## How syncs work
 
@@ -12,7 +19,7 @@ Every durable write ends in a file sync:
 
 - **Linux:** `fdatasync`. The log file is preallocated and never changes size,
   so an append does not update inode metadata and `fdatasync` is enough.
-- **Other Unix-like systems (for example macOS and the BSDs):** a full `fsync`
+- **macOS and the BSDs:** a full `fsync`
   through Go's `os.File.Sync`, which can be slower. (On macOS, Go's `Sync`
   uses `F_FULLFSYNC`.)
 

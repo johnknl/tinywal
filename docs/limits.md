@@ -15,11 +15,13 @@
   limit on `Append` size.
 - **Snapshots are held in memory.** `Open` reads the whole current snapshot
   file, and `Compact` copies the state it is given.
-- **Unix only.** The ring is memory-mapped through `golang.org/x/sys/unix`.
-  See [Platform notes](platforms.md).
+- **Platforms.** Tested on Linux and macOS; mileage may vary on the BSDs.
+  Windows does not work. See [Platform notes](platforms.md).
 
 ## Caveats
 
+- **Read errors crash the process** with `SIGBUS`. See
+  [Platform notes](platforms.md#memory-mapped-reads).
 - **One WAL per directory.** A second `Open`, in this or another process,
   fails with `ErrLocked`. The lock is advisory and works only on a local file
   system for cooperating tinywal users. Do not delete `wal.lock`. See
