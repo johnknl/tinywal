@@ -293,6 +293,16 @@ func TestOpenNestedDirectory(t *testing.T) {
 
 // Open fails, and releases the lock and the half-made log, when a directory
 // it must sync cannot be synced.
+func TestOpenCreatesDirectoryWithDotComponents(t *testing.T) {
+	base := t.TempDir()
+	w := mustOpen(t, base+"/new/./nested/.")
+	defer w.Close()
+
+	if _, err := Open(filepath.Join(base, "new", "nested"), testCapacity); !errors.Is(err, ErrLocked) {
+		t.Fatalf("canonical path: got %v, want ErrLocked", err)
+	}
+}
+
 func TestOpenFailsWhenParentSyncFails(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can read any directory")

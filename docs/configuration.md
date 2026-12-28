@@ -30,9 +30,9 @@ contains:
 | `wal.log.tmp` | Only while creating a log, or left by a crash until the next attempt. |
 
 Do not modify or delete these files, `wal.lock` included, and do not put two
-WALs in one directory: a second `Open` fails with `ErrLocked`. A log from an
-older version is refused with `ErrUnsupportedFormat`; see
-[Recovery](recovery.md#format-version).
+WALs in one directory: a second `Open` fails with `ErrLocked`. A header slot
+that specifies an unknown version makes `Open` fail with
+`ErrUnsupportedFormat`; see [Recovery](recovery.md#format-version).
 
 ## `capacity`
 

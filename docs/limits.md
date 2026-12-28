@@ -1,13 +1,8 @@
 # Limits and caveats
 
-!!! warning "On-disk format and upgrades"
-    The format carries a version, but there is no automatic upgrade. A log
-    from another version is refused with `ErrUnsupportedFormat` and is not
-    changed (though `wal.lock` may be created). Read it with the version that
-    wrote it (`Snapshot` plus `Replay`) and append to a new log with this one.
-    An older tinywal opening a newer log reports `ErrCorruptHeader`, not
-    damage: do not delete the log. Do not assume a later version can open this
-    log either. See [Recovery](recovery.md#format-version).
+!!! note "On-disk format"
+    `Open` reads and writes only the current v1 header layout. It does not
+    migrate files from earlier development builds. See [Recovery](recovery.md#format-version).
 
 ## Limits
 
@@ -63,8 +58,8 @@
   `Release`, writes and syncs the clean-close marker (one extra sync on
   `Close`), then releases the file and lock. If the marker write or sync
   fails, `Close` returns that error and tries to remove the marker so the next
-  `Open` uses unclean recovery. Calls that start after `Close` marks the WAL
-  closed (`Append` when non-empty and not oversized, `Replay`, `Compact`,
+  `Open` uses unclean recovery. Calls that start after `Close` begins
+  (`Append` when non-empty and not oversized, `Replay`, `Compact`,
   `Release`) return `ErrClosed`; `Snapshot` still returns its last data and a
   repeated `Close` returns `nil`. A call already waiting when `Close` starts
   may finish first. An empty `Append` returns `0, nil` even after `Close`. Do

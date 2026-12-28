@@ -65,7 +65,9 @@ must carry `BatchEnd` unless there were no frames. Any invalid frame or
 mismatch fails `Open` with `ErrCorruptLog`, in either recovery policy, without
 changing `wal.log` or the snapshots. Bytes after the clean end are ignored,
 even if they are valid or damaged: they may be records of a failed or
-unfinished write, and new appends overwrite them after the new epoch starts.
+unfinished write. `Open` stores the clean end as a cutoff with the new epoch.
+Recovery then requires frames at or beyond
+that offset to belong to the new epoch or later, even after another crash.
 
 ## Recovery without a clean marker
 
@@ -168,21 +170,16 @@ What it does not cover:
 
 ## Format version
 
-The log has a magic and format version in its header slots. `Open` accepts
-only the current format:
+`Open` reads and writes only the current v1 header layout. Each slot contains
+the recovery cutoff fields; a zero cutoff epoch means no cutoff is active.
+Files from earlier development builds are not migrated.
 
-- A log from a **previous version** or an unknown newer version is refused
-  with `ErrUnsupportedFormat`. Nothing in the log or snapshots is changed,
-  except that `wal.lock` may be created.
-- **There is no automatic upgrade yet.** To move a log, read it with the old
-  version (`Snapshot` plus `Replay`) and append to a new log with this version
-  in a different directory.
-- An **older** tinywal opening a new-format log reports `ErrCorruptHeader`.
-  That means "newer format", not damage: do not delete the log.
+A slot with the log magic and an unknown version causes `ErrUnsupportedFormat`.
+If neither slot is valid, `Open` returns `ErrCorruptHeader`. In either case the
+log and snapshots are unchanged, though `wal.lock` may be created.
 
 The clean-close marker in `wal.lock` has its own magic and version. A short
-marker, another version or a bad checksum is treated as absent. Older tinywal
-binaries ignore the marker, and their epoch bumps make it stale.
+marker, another version or a bad checksum is treated as absent.
 
 ## One WAL per directory
 

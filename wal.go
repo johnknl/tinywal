@@ -42,24 +42,22 @@
 //
 //	slot 0 (4 KiB) | slot 1 (4 KiB) | ring (capacity bytes)
 //
-// A slot (format version 1) is 64 bytes at the start of its 4 KiB block, the
-// rest of which is zero:
+// A version 1 slot occupies 76 bytes at the start of its 4 KiB block:
 //
 //	crc32c(4) | seq(8) | readAbs(8) | readIdx(8) | snapIdx(8) | snapLen(8) |
-//	snapCRC(4) | epoch(4) | marker(1) = 0xFF | snapFile(1) | reserved(2) |
-//	magic(4) = "TWAL" | version(4) = 1
+//	snapCRC(4) | epoch(4) | snapFile(1) | reserved(3) |
+//	magic(4) = "TWAL" | version(4) = 1 | tailAbs(8) | tailEpoch(4)
 //
-// The checksum covers bytes 4 to 63. Before versions existed, snapFile sat
-// where the marker is, and every reader of that format rejects a value of 2 or
-// more, so older binaries cannot mistake a version 1 slot for a valid one.
+// The checksum covers all bytes after itself. When tailEpoch is nonzero,
+// frames at or beyond tailAbs must belong to tailEpoch or later. Open sets
+// this cutoff when it accepts a clean-close marker.
 //
 // The valid slot with the higher seq is current; updates always overwrite
 // the other slot, so a torn slot write falls back to the previous one.
 // Open classifies both slots before it writes anything. A slot with the
-// magic and another version, or a valid slot of the format before versions,
-// makes Open fail with ErrUnsupportedFormat and leave every file untouched:
-// there is no automatic upgrade. Positions in the ring are absolute byte
-// offsets that only grow; the ring position is abs % capacity and the
+// magic and an unknown version makes Open fail with ErrUnsupportedFormat
+// without changing the log or snapshots. Positions in the ring are absolute
+// byte offsets that only grow; the ring position is abs % capacity and the
 // generation, the number of times the ring has wrapped, is abs / capacity.
 //
 // A frame in the ring is:
@@ -143,8 +141,7 @@ const (
 	logName      = "wal.log"
 	slotSize     = 4096
 	headerSize   = 2 * slotSize
-	slotLen      = 64 // the bytes of a slot block that carry meaning
-	slotMarker   = 0xFF
+	slotLen      = 76
 	slotMagic    = "TWAL"
 	slotVersion  = 1
 	frameHdrLen  = 4 + 4 + 8 + 8 + 4
@@ -180,9 +177,8 @@ var (
 	// ErrLocked is returned by Open when another open WAL, in this process or
 	// another, holds the directory.
 	ErrLocked = errors.New("tinywal: directory is in use by another WAL")
-	// ErrUnsupportedFormat is returned by Open for a log written by an older
-	// tinywal format, or by a newer version. Nothing in the log or snapshots
-	// was changed.
+	// ErrUnsupportedFormat is returned by Open when a slot names an unknown
+	// version. Nothing in the log or snapshots was changed.
 	ErrUnsupportedFormat = errors.New("tinywal: unsupported log format")
 
 	crcTable = crc32.MakeTable(crc32.Castagnoli)
@@ -215,14 +211,20 @@ type OpenOptions struct {
 
 // slot is the durable pointer to the live part of the log.
 type slot struct {
-	seq      uint64
-	readAbs  uint64 // absolute position of the first live frame
-	readIdx  uint64 // index of the first live frame
-	snapIdx  uint64 // last index covered by the snapshot
-	snapLen  uint64
-	snapCRC  uint32
-	epoch    uint32 // epoch of the session that wrote this slot
-	snapFile uint8
+	seq       uint64
+	readAbs   uint64 // absolute position of the first live frame
+	readIdx   uint64 // index of the first live frame
+	snapIdx   uint64 // last index covered by the snapshot
+	snapLen   uint64
+	snapCRC   uint32
+	epoch     uint32 // epoch of the session that wrote this slot
+	snapFile  uint8
+	tailAbs   uint64 // first byte where older epochs are excluded
+	tailEpoch uint32 // minimum epoch at tailAbs and beyond; zero means no cutoff
+}
+
+func (s slot) allowsEpoch(abs uint64, epoch uint32) bool {
+	return epoch <= s.epoch && (abs < s.tailAbs || epoch >= s.tailEpoch)
 }
 
 type batch struct {
@@ -259,6 +261,7 @@ type WAL struct {
 	mu       sync.Mutex
 	truncMu  sync.Mutex // serializes Compact, Release and Close; taken before mu
 	busy     bool
+	closing  bool // rejects new work while Close waits for admitted operations
 	policy   RecoveryPolicy
 }
 
@@ -272,12 +275,10 @@ type WAL struct {
 // and snap.1. Every Open, for an existing log too, syncs the directory entries
 // on the path to the log before it returns, so that an interrupted earlier
 // Open cannot leave an acknowledged log in the cache only. That costs one
-// directory sync per path component. It refuses a log written by an older
-// tinywal format, or by a newer version, with ErrUnsupportedFormat before
-// writing anything to the log or snapshots (wal.lock may already have been
-// created); there is no automatic upgrade, so to move such a log, read it
-// with the version that wrote it (Snapshot and Replay) and append it to a
-// new log. Open recovers to the last complete Append and starts a new epoch.
+// directory sync per path component. It returns ErrUnsupportedFormat for
+// unknown slot versions before writing anything to the log or snapshots
+// (wal.lock may already have been created). Open recovers to the last
+// complete Append and starts a new epoch.
 // With a matching clean-close marker it verifies every committed frame and
 // fails with ErrCorruptLog on any damage. It returns ErrCorruptHeader,
 // ErrCorruptSnapshot or ErrCorruptLog for damage, and wraps OS errors. On any
@@ -375,11 +376,13 @@ func mkdirAll(dir string) error {
 		}
 
 		parent, name := splitLast(d)
-		if !errors.Is(err, os.ErrNotExist) || name == "" || name == "." || name == ".." {
+		if !errors.Is(err, os.ErrNotExist) || name == "" || name == ".." || parent == d {
 			return err
 		}
 
-		missing = append([]string{name}, missing...)
+		if name != "." {
+			missing = append([]string{name}, missing...)
+		}
 		d = parent
 	}
 }
@@ -544,20 +547,14 @@ func (w *WAL) load(namespace []string, fresh bool) error {
 	k0, s0 := classifySlot(w.mapped[:slotSize])
 	k1, s1 := classifySlot(w.mapped[slotSize:headerSize])
 
-	// Refuse before anything is written: a v1 log never holds a valid v0
-	// slot, so one means an old log, which is never reinterpreted.
 	if k0 == slotUnsupported || k1 == slotUnsupported {
 		return fmt.Errorf("%w: unknown format version", ErrUnsupportedFormat)
 	}
 
-	if k0 == slotV0 || k1 == slotV0 {
-		return fmt.Errorf("%w: log written by an older tinywal format; no automatic upgrade", ErrUnsupportedFormat)
-	}
-
 	switch {
-	case k0 == slotV1 && (k1 != slotV1 || s0.seq > s1.seq):
+	case k0 == slotValid && (k1 != slotValid || s0.seq > s1.seq):
 		w.slot, w.cur = s0, 0
-	case k1 == slotV1:
+	case k1 == slotValid:
 		w.slot, w.cur = s1, 1
 	default:
 		return ErrCorruptHeader
@@ -579,6 +576,13 @@ func (w *WAL) load(namespace []string, fresh bool) error {
 		return err
 	}
 
+	s := w.slot
+	if s.epoch == math.MaxUint32 {
+		return errors.New("tinywal: session epochs exhausted")
+	}
+	s.seq++
+	s.epoch++
+
 	if fresh {
 		// A log this Open has just created has no records to recover.
 		w.setRecovered(w.slot.readAbs, w.slot.readIdx-1)
@@ -590,6 +594,12 @@ func (w *WAL) load(namespace []string, fresh bool) error {
 
 		if ok && marker.epoch == w.slot.epoch {
 			err = w.recoverClean(marker)
+			if err == nil {
+				// Store the cutoff in the same slot write that makes the marker
+				// stale. A crash can leave either protection in force. Even if
+				// the first tail frame is torn, later ones may still be valid.
+				s.tailAbs, s.tailEpoch = w.durAbs, s.epoch
+			}
 		} else {
 			err = w.recoverUnclean()
 		}
@@ -601,10 +611,6 @@ func (w *WAL) load(namespace []string, fresh bool) error {
 
 	// Persist the new epoch before any frame uses it, so every frame ever
 	// written has an epoch no higher than a slot that is durable.
-	s := w.slot
-	s.seq++
-	s.epoch++
-
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -658,7 +664,7 @@ func (w *WAL) recoverClean(m cleanMarker) error {
 		h, ok := w.ring.header(abs)
 		if !ok || abs+h.size() > m.endAbs || abs+h.size() > limit ||
 			h.gen != abs/w.ring.size || h.idx != idx ||
-			h.epoch < epoch || h.epoch > w.slot.epoch || !w.ring.checksumOK(abs, h) {
+			h.epoch < epoch || !w.slot.allowsEpoch(abs, h.epoch) || !w.ring.checksumOK(abs, h) {
 			return w.corruptAt(abs, idx)
 		}
 
@@ -706,7 +712,7 @@ func (w *WAL) recoverUnclean() error {
 	for abs < limit {
 		h, ok := w.ring.header(abs)
 		if !ok || abs+h.size() > limit || h.gen != abs/w.ring.size || h.idx != idx ||
-			h.epoch < epoch || h.epoch > w.slot.epoch || !w.ring.checksumOK(abs, h) {
+			h.epoch < epoch || !w.slot.allowsEpoch(abs, h.epoch) || !w.ring.checksumOK(abs, h) {
 			if w.policy == RecoveryFailClosed {
 				return w.corruptAt(abs, idx)
 			}
@@ -791,8 +797,12 @@ func (w *WAL) Append(records [][]byte) (uint64, error) {
 	defer w.mu.Unlock()
 
 	// Wait for room in the open batch; a large batch waits for an empty one.
-	for w.err == nil && w.open.n > 0 && w.open.n+len(records) > maxBatchSize {
+	for !w.closing && w.err == nil && w.open.n > 0 && w.open.n+len(records) > maxBatchSize {
 		w.cond.Wait()
+	}
+
+	if w.closing {
+		return 0, ErrClosed
 	}
 
 	if w.err != nil {
@@ -959,6 +969,10 @@ func (w *WAL) truncate(upTo uint64, state []byte, snapshot bool) error {
 	defer w.truncMu.Unlock()
 
 	w.mu.Lock()
+	if w.closing {
+		w.mu.Unlock()
+		return ErrClosed
+	}
 	s, durIdx, err := w.slot, w.durIdx, w.err
 	w.mu.Unlock()
 
@@ -1024,8 +1038,14 @@ func (w *WAL) truncate(upTo uint64, state []byte, snapshot bool) error {
 // marker fails, Close reports that error and tries to remove the marker, so
 // the next Open falls back to unclean recovery as if Close had not been
 // called. Calls that start after Close began fail with ErrClosed, and a
-// second Close returns nil. Close must not be called from a Replay callback.
+// second Close returns nil. Snapshot, empty Append and oversized Append keep
+// their usual behavior. Close must not be called from a Replay callback.
 func (w *WAL) Close() error {
+	w.mu.Lock()
+	w.closing = true
+	w.cond.Broadcast()
+	w.mu.Unlock()
+
 	// truncMu before mu, as in truncate: a running truncation reads the
 	// mapping and must finish before it is unmapped. Holding truncMu until
 	// the resources are released makes a later truncate see ErrClosed.
@@ -1057,8 +1077,12 @@ func (w *WAL) acquire() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	for w.busy && w.err == nil {
+	for !w.closing && w.busy && w.err == nil {
 		w.cond.Wait()
+	}
+
+	if w.closing {
+		return ErrClosed
 	}
 
 	if w.err != nil {
@@ -1114,9 +1138,6 @@ func (w *WAL) writeRing(buf []byte, abs uint64) error {
 	return nil
 }
 
-// encodeSlot encodes s as a v1 slot: the v0 field offsets, with a marker
-// where v0 keeps snapFile (every v0 reader rejects it) and the magic and
-// version at the end.
 func encodeSlot(s slot) []byte {
 	b := make([]byte, 4, slotLen)
 	b = binary.LittleEndian.AppendUint64(b, s.seq)
@@ -1126,9 +1147,11 @@ func encodeSlot(s slot) []byte {
 	b = binary.LittleEndian.AppendUint64(b, s.snapLen)
 	b = binary.LittleEndian.AppendUint32(b, s.snapCRC)
 	b = binary.LittleEndian.AppendUint32(b, s.epoch)
-	b = append(b, slotMarker, s.snapFile, 0, 0)
+	b = append(b, s.snapFile, 0, 0, 0)
 	b = append(b, slotMagic...)
 	b = binary.LittleEndian.AppendUint32(b, slotVersion)
+	b = binary.LittleEndian.AppendUint64(b, s.tailAbs)
+	b = binary.LittleEndian.AppendUint32(b, s.tailEpoch)
 	binary.LittleEndian.PutUint32(b, crc32.Checksum(b[4:], crcTable))
 
 	return b
@@ -1139,78 +1162,46 @@ type slotKind uint8
 
 const (
 	slotInvalid     slotKind = iota // torn or never written
-	slotV1                          // a valid slot of this format
-	slotV0                          // a valid slot of the format before versions
+	slotValid                       // a valid version 1 slot
 	slotUnsupported                 // carries the magic with another version
 )
 
-// classifySlot says which format b holds. Only for slotV1 is the slot
-// returned.
+// classifySlot distinguishes an unknown version from an invalid slot.
 func classifySlot(b []byte) (slotKind, slot) {
-	if string(b[56:60]) == slotMagic {
-		if binary.LittleEndian.Uint32(b[60:]) != slotVersion {
-			return slotUnsupported, slot{}
-		}
-
-		if s, ok := parseSlot(b); ok {
-			return slotV1, s
-		}
-
-		return slotInvalid, slot{}
+	if s, ok := parseSlot(b); ok {
+		return slotValid, s
 	}
-
-	if isSlotV0(b) {
-		return slotV0, slot{}
+	if len(b) >= 64 && string(b[56:60]) == slotMagic && binary.LittleEndian.Uint32(b[60:]) != slotVersion {
+		return slotUnsupported, slot{}
 	}
 
 	return slotInvalid, slot{}
 }
 
-// isSlotV0 reports whether b is a valid slot of the format before versions:
-// 53 bytes, a checksum over bytes 4 to 52, snapFile at 52.
-func isSlotV0(b []byte) bool {
-	if crc32.Checksum(b[4:53], crcTable) != binary.LittleEndian.Uint32(b) {
-		return false
-	}
-
-	return slotInRange(slot{
-		seq:      binary.LittleEndian.Uint64(b[4:]),
-		readAbs:  binary.LittleEndian.Uint64(b[12:]),
-		readIdx:  binary.LittleEndian.Uint64(b[20:]),
-		snapIdx:  binary.LittleEndian.Uint64(b[28:]),
-		snapFile: b[52],
-	})
-}
-
-// parseSlot decodes a valid v1 slot.
+// parseSlot decodes a valid version 1 slot.
 func parseSlot(b []byte) (slot, bool) {
-	if crc32.Checksum(b[4:slotLen], crcTable) != binary.LittleEndian.Uint32(b) ||
-		string(b[56:60]) != slotMagic || binary.LittleEndian.Uint32(b[60:]) != slotVersion ||
-		b[52] != slotMarker {
+	if len(b) < slotLen || string(b[56:60]) != slotMagic || binary.LittleEndian.Uint32(b[60:]) != slotVersion ||
+		crc32.Checksum(b[4:slotLen], crcTable) != binary.LittleEndian.Uint32(b) {
 		return slot{}, false
 	}
 
 	s := slot{
-		seq:      binary.LittleEndian.Uint64(b[4:]),
-		readAbs:  binary.LittleEndian.Uint64(b[12:]),
-		readIdx:  binary.LittleEndian.Uint64(b[20:]),
-		snapIdx:  binary.LittleEndian.Uint64(b[28:]),
-		snapLen:  binary.LittleEndian.Uint64(b[36:]),
-		snapCRC:  binary.LittleEndian.Uint32(b[44:]),
-		epoch:    binary.LittleEndian.Uint32(b[48:]),
-		snapFile: b[53],
+		seq:       binary.LittleEndian.Uint64(b[4:]),
+		readAbs:   binary.LittleEndian.Uint64(b[12:]),
+		readIdx:   binary.LittleEndian.Uint64(b[20:]),
+		snapIdx:   binary.LittleEndian.Uint64(b[28:]),
+		snapLen:   binary.LittleEndian.Uint64(b[36:]),
+		snapCRC:   binary.LittleEndian.Uint32(b[44:]),
+		epoch:     binary.LittleEndian.Uint32(b[48:]),
+		snapFile:  b[52],
+		tailAbs:   binary.LittleEndian.Uint64(b[64:]),
+		tailEpoch: binary.LittleEndian.Uint32(b[72:]),
 	}
 
-	return s, slotInRange(s)
-}
-
-// slotInRange checks the fields. Positions and indexes stay far below 2^63 in
-// practice; a slot beyond that, or with a snapshot past its first live
-// record, is damaged.
-func slotInRange(s slot) bool {
-	return s.seq > 0 && s.snapFile < 2 &&
+	valid := s.seq > 0 && s.snapFile < 2 &&
 		s.readAbs <= math.MaxInt64 && s.readIdx >= 1 && s.readIdx <= math.MaxInt64 &&
-		s.snapIdx < s.readIdx
+		s.snapIdx < s.readIdx && s.tailEpoch <= s.epoch
+	return s, valid
 }
 
 // appendFrame appends a frame to buf. end sets BatchEnd, bit 31 of the length
