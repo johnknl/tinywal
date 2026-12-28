@@ -18,6 +18,7 @@
 // AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
 
 // Package tinywal is a minimal write-ahead log: one fixed-size, preallocated
 // log file used as a ring, two header slots that say where the live records
@@ -210,7 +211,7 @@ type OpenOptions struct {
 }
 
 // slot is the durable pointer to the live part of the log.
-type slot struct {
+type slot struct { //nolint:govet // field order follows the meaning, not the size
 	seq       uint64
 	readAbs   uint64 // absolute position of the first live frame
 	readIdx   uint64 // index of the first live frame
@@ -383,6 +384,7 @@ func mkdirAll(dir string) error {
 		if name != "." {
 			missing = append([]string{name}, missing...)
 		}
+
 		d = parent
 	}
 }
@@ -448,9 +450,11 @@ func open(root *os.Root, lock *os.File, capacity int64, namespace []string, poli
 // snapshot files before wal.log is renamed into place, the rest after.
 func create(root *os.Root, capacity int64, syncAfterCreate []string) (*os.File, error) {
 	maxCapacity := int64(math.MaxInt) - headerSize
+
 	if capacity < MinCapacity {
 		return nil, fmt.Errorf("tinywal: capacity %d below minimum %d", capacity, MinCapacity)
 	}
+
 	if capacity > maxCapacity {
 		return nil, fmt.Errorf("tinywal: capacity %d exceeds maximum %d", capacity, maxCapacity)
 	}
@@ -584,6 +588,7 @@ func (w *WAL) load(namespace []string, fresh bool) error {
 	if s.epoch == math.MaxUint32 {
 		return errors.New("tinywal: session epochs exhausted")
 	}
+
 	s.seq++
 	s.epoch++
 
@@ -977,6 +982,7 @@ func (w *WAL) truncate(upTo uint64, state []byte, snapshot bool) error {
 		w.mu.Unlock()
 		return ErrClosed
 	}
+
 	s, durIdx, err := w.slot, w.durIdx, w.err
 	w.mu.Unlock()
 
@@ -1175,6 +1181,7 @@ func classifySlot(b []byte) (slotKind, slot) {
 	if s, ok := parseSlot(b); ok {
 		return slotValid, s
 	}
+
 	if len(b) >= 64 && string(b[56:60]) == slotMagic && binary.LittleEndian.Uint32(b[60:]) != slotVersion {
 		return slotUnsupported, slot{}
 	}
@@ -1205,6 +1212,7 @@ func parseSlot(b []byte) (slot, bool) {
 	valid := s.seq > 0 && s.snapFile < 2 &&
 		s.readAbs <= math.MaxInt64 && s.readIdx >= 1 && s.readIdx <= math.MaxInt64 &&
 		s.snapIdx < s.readIdx && s.tailEpoch <= s.epoch
+
 	return s, valid
 }
 

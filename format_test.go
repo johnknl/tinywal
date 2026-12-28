@@ -36,13 +36,16 @@ func hashFiles(t *testing.T, dir string) [3][32]byte {
 	t.Helper()
 
 	var out [3][32]byte
+
 	for i, name := range []string{logName, snapNames[0], snapNames[1]} {
 		b, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
 			t.Fatal(err)
 		}
+
 		out[i] = sha256.Sum256(b)
 	}
+
 	return out
 }
 
@@ -54,20 +57,25 @@ func TestOpenRefusesUnknownVersion(t *testing.T) {
 			dir := t.TempDir()
 			w := mustOpen(t, dir)
 			mustAppend(t, w, "a")
+
 			if err := w.Close(); err != nil {
 				t.Fatal(err)
 			}
 
 			path := filepath.Join(dir, logName)
+
 			file, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)
 			}
+
 			b := file[slotNo*slotSize:][:slotLen]
 			binary.LittleEndian.PutUint32(b[60:], 2)
+
 			if fixCRC {
 				binary.LittleEndian.PutUint32(b, crc32.Checksum(b[4:], crcTable))
 			}
+
 			if err := os.WriteFile(path, file, 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -78,6 +86,7 @@ func TestOpenRefusesUnknownVersion(t *testing.T) {
 					t.Fatalf("slot %d, corrected checksum %t: got %v, want ErrUnsupportedFormat", slotNo, fixCRC, err)
 				}
 			}
+
 			if hashFiles(t, dir) != before {
 				t.Fatal("a refused open changed the files")
 			}
@@ -97,6 +106,7 @@ func TestSlotV1Layout(t *testing.T) {
 			binary.LittleEndian.Uint64(b[64:]) != want.tailAbs || binary.LittleEndian.Uint32(b[72:]) != want.tailEpoch {
 			t.Fatalf("layout %x", b)
 		}
+
 		if kind, got := classifySlot(b); kind != slotValid || got != want {
 			t.Fatalf("classified (%v, %+v), want a valid slot with %+v", kind, got, want)
 		}
@@ -105,6 +115,7 @@ func TestSlotV1Layout(t *testing.T) {
 
 func TestSlotV1RejectsInvalidHeader(t *testing.T) {
 	good := encodeSlot(slot{seq: 2, readIdx: 1, epoch: 5, tailAbs: 29, tailEpoch: 4})
+
 	for name, edit := range map[string]func([]byte){
 		"snapshot file": func(b []byte) { b[52] = 2 },
 		"magic":         func(b []byte) { b[56] = 'X' },
@@ -114,14 +125,17 @@ func TestSlotV1RejectsInvalidHeader(t *testing.T) {
 			b := append([]byte(nil), good...)
 			edit(b)
 			binary.LittleEndian.PutUint32(b, crc32.Checksum(b[4:], crcTable))
+
 			if kind, _ := classifySlot(b); kind != slotInvalid {
 				t.Fatalf("got slot kind %v, want invalid", kind)
 			}
 		})
 	}
+
 	if kind, _ := classifySlot(good[:64]); kind != slotInvalid {
 		t.Fatal("accepted a slot without its cutoff fields")
 	}
+
 	good[72] ^= 1
 	if kind, _ := classifySlot(good); kind != slotInvalid {
 		t.Fatal("accepted damage to the cutoff")

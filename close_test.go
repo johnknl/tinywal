@@ -18,6 +18,7 @@
 // AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
 
 package tinywal
 
@@ -192,6 +193,7 @@ func TestCloseRejectsNewWorkWhileWaitingForReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if _, err := w.Append([][]byte{make([]byte, MinCapacity-frameHdrLen)}); err != nil {
 		t.Fatal(err)
 	}
@@ -199,25 +201,33 @@ func TestCloseRejectsNewWorkWhileWaitingForReplay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		entered := make(chan struct{})
 		unblock := make(chan struct{})
+
 		replayed := make(chan error, 1)
 		go func() {
 			replayed <- w.Replay(func(uint64, []byte) error {
 				close(entered)
 				<-unblock
+
 				return nil
 			})
 		}()
+
 		<-entered
+
 		closed := make(chan error, 1)
 		go func() { closed <- w.Close() }()
+
 		synctest.Wait()
 
 		if _, err := w.Append([][]byte{nil}); !errors.Is(err, ErrClosed) {
 			t.Errorf("append after Close started: got %v, want ErrClosed", err)
 		}
+
 		lateReplay := make(chan error, 1)
 		go func() { lateReplay <- w.Replay(func(uint64, []byte) error { return nil }) }()
+
 		synctest.Wait()
+
 		select {
 		case err := <-lateReplay:
 			if !errors.Is(err, ErrClosed) {
@@ -228,9 +238,11 @@ func TestCloseRejectsNewWorkWhileWaitingForReplay(t *testing.T) {
 		}
 
 		close(unblock)
+
 		if err := <-replayed; err != nil {
 			t.Error(err)
 		}
+
 		if err := <-closed; err != nil {
 			t.Error(err)
 		}

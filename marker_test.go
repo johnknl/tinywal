@@ -18,6 +18,7 @@
 // AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
 
 package tinywal
 
@@ -126,16 +127,19 @@ func TestCleanMarkerExcludedTailStaysExcludedAfterCrash(t *testing.T) {
 		if want, got := os.Getenv(tailCrashChildDir+"_REPLAY"), collect(t, w); got != want {
 			t.Fatalf("child reopen: got %s, want %s", got, want)
 		}
+
 		if os.Getenv(tailCrashChildDir+"_RELEASE") == "1" {
 			// Replace only the first old frame and release its replacement.
 			// The next scan starts at the old final frame without a predecessor.
 			if next := mustAppend(t, w, "d"); next != 2 {
 				t.Fatalf("next index %d, want 2", next)
 			}
+
 			if err := w.Release(2); err != nil {
 				t.Fatal(err)
 			}
 		}
+
 		os.Exit(0) // Terminate without running Close.
 	}
 
@@ -150,10 +154,12 @@ func testExcludedTailAfterCrash(t *testing.T, tornFirstFrame bool) {
 	crashAfterOpen := func(replay string, release bool) {
 		t.Helper()
 		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCleanMarkerExcludedTailStaysExcludedAfterCrash$")
+
 		cmd.Env = append(os.Environ(), tailCrashChildDir+"="+dir, tailCrashChildDir+"_REPLAY="+replay)
 		if release {
 			cmd.Env = append(cmd.Env, tailCrashChildDir+"_RELEASE=1")
 		}
+
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("child: %v: %s", err, out)
 		}
@@ -166,27 +172,34 @@ func testExcludedTailAfterCrash(t *testing.T, tornFirstFrame bool) {
 	// torn first frame.
 	abs := w.durAbs
 	frames := appendFrame(nil, abs/w.ring.size, w.next, w.slot.epoch, []byte("b"), false)
+
 	frames = appendFrame(frames, (abs+uint64(len(frames)))/w.ring.size, w.next+1, w.slot.epoch, []byte("c"), true)
 	if tornFirstFrame {
 		frames[frameHdrLen] ^= 1
 	}
+
 	if err := w.writeRing(frames, abs); err != nil {
 		t.Fatal(err)
 	}
+
 	if err := datasync(w.f); err != nil {
 		t.Fatal(err)
 	}
+
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
 
 	crashAfterOpen("[1:a]", false)
 	crashAfterOpen("[1:a]", true)
+
 	w = mustOpen(t, dir)
 	defer w.Close()
+
 	if got := collect(t, w); got != "[]" {
 		t.Fatalf("reopen after Release and crash: got %s", got)
 	}
+
 	if next := mustAppend(t, w, "e"); next != 3 {
 		t.Fatalf("next index %d, want 3", next)
 	}
