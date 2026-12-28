@@ -79,16 +79,12 @@ records at once.
 
 ## When Compact fails
 
-If `Compact` cannot write the snapshot file, it returns the error and the log is
-unchanged and still usable. This includes a snapshot file that is missing
-(deleted by hand): `Compact` never creates one. If the failure happens in the write and sync that
-makes the new state current, the WAL becomes unusable like after any failed
-write; see [Appending](appending.md#after-a-failed-write).
+If `Compact` cannot write the snapshot file, it returns the error and leaves
+the log unchanged and usable. This includes a snapshot file deleted by hand:
+`Compact` never creates one. If the write and sync that make the new state
+current fail, the WAL becomes unusable like after any failed write; see
+[Appending](appending.md#after-a-failed-write).
 
 A crash during `Compact` leaves either the old state or the new one, never a
-mix: the previous snapshot is kept until the new one is complete and current.
-If a flush that carries the new slot fails, the WAL becomes unusable and
-whether that slot reached the disk is unknown; a later `Close` writes the
-clean marker at the last successful commit boundary, and the next `Open` still
-sees either the old snapshot or the new one with its corresponding read
-position, checking the committed frames against the marker.
+mix. The same holds if the slot flush fails and the WAL is reopened: the old
+or new snapshot appears with its corresponding read position.

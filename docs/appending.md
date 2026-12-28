@@ -15,41 +15,33 @@ others follow consecutively. An empty batch does nothing and returns
 
 When `Append` returns `nil`, all of its records have been written and synced
 to stable storage. There is no separate flush call and nothing buffered in the
-WAL that `Close` would have to write.
-
-A successful `Close` writes and syncs a checksummed clean-close marker in
-`wal.lock`, recording the last successful commit. This is not a flush of
-records; it lets a later `Open` distinguish a clean close from an abnormal
-termination and verify committed records instead of trimming them. If writing
-or syncing the marker fails, `Close` returns that error and the next `Open`
-falls back to recovery without a marker. See [Recovery](recovery.md).
+WAL that `Close` would have to write. A successful `Close` writes a
+clean-close marker in `wal.lock` so a later `Open` can verify committed
+records; see [Recovery](recovery.md).
 
 After a crash, a call is recovered whole or not at all, also when it shared a
-group commit with other calls; see [Recovery](recovery.md#what-survives-a-crash).
-If the process does not close cleanly, that includes a call whose write or
-sync failed, or whose result was lost: it may still turn up after a restart,
-so deduplicate on your side if you need exactly-once processing.
+group commit; see [Recovery](recovery.md#what-survives-a-crash). Without a
+clean close this includes a call whose write or sync failed, or whose result
+was lost: it may still turn up after a restart, so deduplicate if you need
+exactly-once processing.
 
 Appended records are visible to `Replay` right away.
 
 ## Group commit
 
 `WAL` is safe for concurrent use. Appends from several goroutines are
-collected into one batch that is written and synced once; the records of a
-single `Append` call share that sync too. One of the waiting callers performs
-the flush while the others wait, and appends that arrive during a flush form
-the next batch. So with many concurrent writers each call is still durable
-when it returns, but the sync cost is shared. For throughput, either call
-`Append` from many goroutines or pass several records per call; see
+collected into one batch that is written and synced once; one waiting caller
+performs the flush while the others wait, and appends arriving during a flush
+form the next batch. Concurrent writers share the sync cost. For throughput,
+call `Append` from many goroutines or pass several records per call; see
 [Performance](performance.md).
 
 Records of concurrent calls are numbered in the order the calls got into the
 log. A call's own records are always consecutive.
 
-A batch being collected holds at most 1024 records. An `Append` that would go
-over that waits until the current batch has been taken by a flush. A single
-call with more than 1024 records is accepted: it waits for an empty batch and
-then goes through on its own.
+A batch being collected holds at most 1024 records; an `Append` that would
+exceed that waits for the current batch to be taken. A single call with more
+than 1024 records is accepted: it waits for an empty batch and runs on its own.
 
 ## Errors
 
@@ -59,12 +51,11 @@ then goes through on its own.
   the ring. It can never fit, whatever you release.
 - `ErrFull`: the ring has no room for the whole batch right now. `Compact` or
   `Release` frees space.
-- `ErrClosed`: the WAL was closed. Nothing was written.
+- `ErrClosed`: the WAL was closed.
 
-A batch rejected with one of these errors is not written at all. Any other
-error means the write or sync failed, see
-[After a failed write](#after-a-failed-write). Whether the records reached the
-disk is unknown; after recovery the call is kept whole or not at all.
+Any other error means the write or sync failed; see
+[After a failed write](#after-a-failed-write). Whether those records reached
+the disk is unknown; after recovery the call is there whole or not at all.
 
 ```go
 first, err := w.Append(batch)
@@ -79,44 +70,37 @@ case err != nil:
 }
 ```
 
-These checks are not made in one fixed order for every state of the WAL. An
-empty batch returns `0, nil` and an oversized record or batch returns
-`ErrTooLarge` right away, even on a closed WAL or one that failed earlier.
-Otherwise a closed or failed WAL returns its error, before `ErrFull` is
-considered.
+The checks are not in one fixed order. An empty batch returns `0, nil` and an
+oversized record or batch returns `ErrTooLarge` right away, even on a closed
+or failed WAL. Otherwise a closed or failed WAL returns its error before
+`ErrFull` is considered.
 
-Each record takes its data plus a small fixed header (currently 28 bytes) of
-ring space.
+Each record takes its data plus a 28-byte header of ring space.
 
 ## After a failed write
 
-If writing or syncing the log fails, the WAL becomes unusable: the callers
-whose records were in that flush get the underlying error, and later calls to
-`Append` (with a non-empty batch that is not oversized), `Replay`, `Compact`
-and `Release` return an error wrapping `tinywal: log unusable after failed
-write`. It stays that way until you `Close` it and `Open` the directory again.
-`Snapshot` has no error result and keeps returning the last snapshot it had.
-After a `Close`, calls return `ErrClosed` instead, and a repeated `Close`
-returns `nil`.
+If writing or syncing the log fails, the WAL becomes unusable: callers in
+that flush get the underlying error, and later `Append` (non-empty and not
+oversized), `Replay`, `Compact` and `Release` fail with an error wrapping
+`tinywal: log unusable after failed write` until you `Close` and `Open` the
+directory again. `Snapshot` still returns its last data. After `Close`, calls
+return `ErrClosed`, and a repeated `Close` returns `nil`.
 
-This applies to a failed write or sync of the log itself, which includes the
-flush that makes a `Compact` or `Release` current. A failure to write the
-snapshot file inside `Compact` is different: `Compact` returns that error, the
-log is unchanged and stays usable. See [Compaction](compaction.md#when-compact-fails).
+This covers failed writes or syncs of the log itself, including a `Compact` or
+`Release` slot flush. A failed snapshot-file write inside `Compact` is
+different: `Compact` returns the error, the log stays usable and unchanged.
+See [Compaction](compaction.md#when-compact-fails).
 
-The error does not tell you whether the records of the failed flush reached
-the disk. What a later `Open` sees depends on how this session ends:
+What a later `Open` sees from the failed flush depends on how the session
+ends:
 
-- If you call `Close` and it succeeds, the clean-close marker records the last
-  successful commit boundary, before the failed flush. The next `Open` checks
-  that committed prefix strictly and ignores the failed call's bytes even if
-  they reached the disk. The failed call is then gone.
-- If the process crashes before closing, or `Close` fails to write or sync the
-  marker, there is no clean marker. Recovery without a marker can keep or drop
-  the failed call as a whole, depending on whether its final `BatchEnd` frame
-  survived.
+- After a successful `Close`, the clean marker records the last successful
+  commit before the failed flush, so the next `Open` ignores the failed call's
+  bytes even if they reached disk.
+- After a crash, or if `Close` fails or the marker is absent, recovery without
+  a marker may keep or drop the failed call as a whole, depending on whether
+  its final `BatchEnd` frame survived.
 
-Records whose `Append` returned `nil` earlier are unaffected. The same
-uncertainty applies to a call whose result you never saw because of a crash:
-its records may or may not be in the log after a restart. See
+Records from earlier successful `Append` calls are unaffected. The same
+uncertainty applies to a call whose result was lost to a crash. See
 [Recovery](recovery.md).

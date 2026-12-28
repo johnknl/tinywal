@@ -30,15 +30,14 @@ unchanged. The WAL stays usable.
 
 ## The data is borrowed
 
-The `data` slice passed to your function points straight into the memory-mapped
-log file (or, for a record that wraps around the end of the ring, into a
-buffer that is reused for the next record). So:
+The `data` slice passed to your function points into the memory-mapped log
+file, or, for a record wrapping around the ring end, into a reused buffer. So:
 
-- Do not modify it. For a record inside the mapping, which is read-only,
-  writing crashes the process.
-- Do not keep it after your function returns. Its contents are overwritten once
-  the space is reused, and the mapping goes away on `Close`. Copy what you need
-  (`string(data)` and `append([]byte(nil), data...)` both copy).
+- Do not modify it. For a record inside the read-only mapping, writing crashes
+  the process.
+- Do not keep it after the callback returns. Its contents are overwritten when
+  the space is reused, and the mapping goes away on `Close`. Copy what you
+  need (`string(data)` and `append([]byte(nil), data...)` both copy).
 
 ## Do not call back into the WAL from the callback
 

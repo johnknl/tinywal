@@ -8,40 +8,34 @@ tinywal needs a Unix-like operating system: the log is memory-mapped with
 
 ## How syncs work
 
-Every durable write ends in a sync of the file:
+Every durable write ends in a file sync:
 
 - **Linux:** `fdatasync`. The log file is preallocated and never changes size,
-  so an append does not change the file's metadata and `fdatasync` is enough;
-  it skips the extra inode update that `fsync` would do.
-- **Other Unix-like systems (for example macOS and the BSDs):** a full
-  `fsync` through Go's `os.File.Sync`. It can be slower than `fdatasync`.
-  (On macOS, Go's `Sync` asks the drive to flush its cache with
-  `F_FULLFSYNC`.)
+  so an append does not update inode metadata and `fdatasync` is enough.
+- **Other Unix-like systems (for example macOS and the BSDs):** a full `fsync`
+  through Go's `os.File.Sync`, which can be slower. (On macOS, Go's `Sync`
+  uses `F_FULLFSYNC`.)
 
-`Close` also writes the 32-byte clean-close marker into `wal.lock` and syncs
-that file with `fdatasync` (or `fsync` where needed). This is one extra sync
-on `Close`; the append, compaction and release paths never sync `wal.lock`.
-The write grows `wal.lock` from empty to the marker size on the first clean
-close, and `fdatasync` covers the size metadata needed to read it back.
+`Close` writes the 32-byte clean-close marker into `wal.lock` and syncs that
+file with the same primitive. This is one extra sync on `Close`; append,
+compaction and release paths never sync `wal.lock`.
 
-Directory entries are made durable too: creating a log syncs its directory and
-every ancestor directory, and every `Open` of an existing log likewise syncs
-the log's directory and all ancestors (one directory sync per path component)
-before returning. Directory entries left behind by an interrupted earlier
-`Open` are durable too.
+Directory entries are also made durable: creation syncs the new entries, and
+every `Open` syncs the log's directory and all ancestors (one sync per path
+component) before returning. Entries left by an interrupted earlier `Open`
+are durable too.
 
-tinywal's durability promise ("durable when `Append` returns") is only as
-strong as the storage's: if the file system or device acknowledges syncs
-without writing to stable storage, records can still be lost.
+The durability promise is only as strong as the storage: if the file system or
+device acknowledges syncs without writing to stable storage, records can still
+be lost.
 
 ## File systems
 
 The directory lock (`flock` on `wal.lock`) needs a local file system. On
 network or FUSE file systems it may not be honoured, or may be local to one
-host; there, tinywal cannot stop two openers from overwriting each other.
-`wal.lock` also carries the clean-close marker; if a file system loses or
-corrupts its contents, reopening falls back to recovery without a marker (see
-[Recovery](recovery.md)). The log file is mapped and also written through
-ordinary file writes, so it needs a file system that supports `mmap` of
-regular files. Performance figures in this documentation were measured on
-ext4; see [Performance](performance.md).
+host, so tinywal cannot stop two openers from overwriting each other.
+`wal.lock` also holds the clean-close marker; if its contents are lost or
+corrupt, reopening falls back to recovery without a marker (see
+[Recovery](recovery.md)). The log is mapped and also written with ordinary
+file writes, so the file system must support `mmap` of regular files.
+Performance figures were measured on ext4; see [Performance](performance.md).

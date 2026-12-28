@@ -43,25 +43,18 @@ func main() {
 
 Run it twice: the second run replays the records of the first.
 
-What happens here:
-
-- `Open` creates the directory and the log if needed. The capacity argument
-  only matters when the log is created; for an existing log it is ignored.
-- `Snapshot` returns the latest snapshot and the index of the last record it
-  covers. `Replay` then visits the records after it. Together they rebuild
-  your in-memory state.
-- `Append` takes a batch of records, gives them consecutive indexes and
-  returns the index of the first one.
-- `Close` waits for running work, writes and syncs a clean-close marker in
-  `wal.lock` so a later `Open` can verify the committed records instead of
-  trimming them, then releases the file and the directory lock. Appended
-  records are already durable, so acknowledged records are not lost if the
-  process dies without calling it; without a clean close the next `Open`
-  assumes an abnormal termination and trims an invalid tail by default. See
+- `Open` creates the directory and log if needed; `capacity` only matters at
+  creation and is ignored for an existing log.
+- `Snapshot` returns the latest snapshot and the last index it covers;
+  `Replay` then visits every record after it.
+- `Append` takes a batch, gives the records consecutive indexes and returns
+  the first one.
+- `Close` waits for running work, writes and syncs the clean-close marker,
+  then releases the file and lock. Acknowledged records are already durable if
+  the process dies without closing, but the next `Open` then treats it as an
+  abnormal termination and trims an invalid tail by default. See
   [Recovery](recovery.md).
 
-A log that is only appended to eventually fills up. Add `Compact` or
-`Release` calls to your program: see [Compaction](compaction.md).
-
-A complete, tested version of the usual cycle (recover, append, compact) is
-in [`example_test.go`](https://github.com/johnknl/tinywal/blob/main/example_test.go).
+An append-only log eventually fills up; add `Compact` or `Release` calls (see
+[Compaction](compaction.md)). A complete tested cycle is in
+[`example_test.go`](https://github.com/johnknl/tinywal/blob/main/example_test.go).
