@@ -447,8 +447,12 @@ func open(root *os.Root, lock *os.File, capacity int64, namespace []string, poli
 // with its empty snapshot files, and makes every directory entry durable: the
 // snapshot files before wal.log is renamed into place, the rest after.
 func create(root *os.Root, capacity int64, syncAfterCreate []string) (*os.File, error) {
-	if capacity < MinCapacity || capacity > math.MaxInt64-headerSize {
+	maxCapacity := int64(math.MaxInt) - headerSize
+	if capacity < MinCapacity {
 		return nil, fmt.Errorf("tinywal: capacity %d below minimum %d", capacity, MinCapacity)
+	}
+	if capacity > maxCapacity {
+		return nil, fmt.Errorf("tinywal: capacity %d exceeds maximum %d", capacity, maxCapacity)
 	}
 
 	// Empty files left by a crash before the rename are fine.

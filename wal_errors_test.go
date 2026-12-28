@@ -43,6 +43,10 @@ func TestOpenErrors(t *testing.T) {
 	if _, err := Open(t.TempDir(), MinCapacity-1); err == nil {
 		t.Fatal("capacity below the minimum was accepted")
 	}
+
+	if _, err := Open(t.TempDir(), math.MaxInt64); err == nil {
+		t.Fatal("capacity above the maximum was accepted")
+	}
 }
 
 func TestOpenCorruptHeader(t *testing.T) {
